@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "description": "MahdiLogisim — classic Logisim 2.7.2 rebuilt for the browser (desktop, Android, iPhone).",
   "license": "GPL-2.0-only",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",

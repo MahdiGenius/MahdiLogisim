@@ -60,7 +60,7 @@ only), and there is no account system or cloud sync — students export their ow
 
 ## Development
 
-Requires **Node.js 20+** and npm.
+Requires **Node.js 20.19+ or 22.12+** (Vite 8 requirement) and npm.
 
 ```bash
 npm install
