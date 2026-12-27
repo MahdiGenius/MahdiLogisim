@@ -1,10 +1,31 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { app } from '../state.svelte';
 
   let showGrid = $state(true);
+  let saveName = $state('');
+  let saveInput: HTMLInputElement | undefined = $state();
+
+  const dialogTitle = $derived(
+    app.dialog === 'about'
+      ? 'About MahdiLogisim'
+      : app.dialog === 'saveAs'
+        ? 'Save As'
+        : 'Preferences',
+  );
 
   $effect(() => {
     if (app.dialog === 'preferences') showGrid = app.showGrid;
+  });
+
+  $effect(() => {
+    if (app.dialog === 'saveAs') {
+      saveName = app.projectName;
+      void tick().then(() => {
+        saveInput?.focus();
+        saveInput?.select();
+      });
+    }
   });
 
   function close() {
@@ -12,6 +33,11 @@
   }
 
   function ok() {
+    if (app.dialog === 'saveAs') {
+      if (!app.saveProjectAs(saveName)) return;
+      close();
+      return;
+    }
     if (app.dialog === 'preferences') {
       app.showGrid = showGrid;
       app.persist();
@@ -35,7 +61,7 @@
   >
     <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
       <div class="dlg-titlebar">
-        <span id="dlg-title">{app.dialog === 'about' ? 'About MahdiLogisim' : 'Preferences'}</span>
+        <span id="dlg-title">{dialogTitle}</span>
         <button type="button" class="dlg-x" aria-label="Close" title="Close" onclick={close}>
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
             <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" stroke="currentColor" stroke-width="1" />
@@ -47,10 +73,14 @@
         <div class="dlg-body about-body">
           <img class="about-icon px" src="/img/logisim-icon-48.png" width="48" height="48" alt="" />
           <div class="about-text">
-            <h2>MahdiLogisim <span>0.1.0 — Milestone 0</span></h2>
+            <h2>MahdiLogisim <span>0.2.0 — Milestone 1</span></h2>
             <p>
               A browser rebuild of Logisim 2.7.2 for Al-Safwa University — Computer Techniques
               Engineering. Design and simulate logic circuits on desktop, Android and iPhone.
+            </p>
+            <p class="muted">
+              Milestone 1 includes gates, I/O pins, LED, clock, constant, power, ground, pull
+              resistor, wiring, simulation, undo/redo and Logisim <code>.circ</code> files.
             </p>
             <p class="muted">
               Based on Logisim by Carl Burch and contributors. Free software under the GNU GPL v2.
@@ -59,6 +89,28 @@
             </p>
           </div>
         </div>
+      {:else if app.dialog === 'saveAs'}
+        <div class="dlg-body save-body">
+          <label class="save-label" for="save-name-input">Project name:</label>
+          <input
+            id="save-name-input"
+            class="save-input"
+            type="text"
+            spellcheck="false"
+            bind:this={saveInput}
+            bind:value={saveName}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                ok();
+              }
+            }}
+          />
+          <p class="muted">
+            Downloads <code>{saveName.trim().replace(/\.circ$/i, '') || 'Untitled'}.circ</code> — a
+            Logisim 2.7.2 compatible project file.
+          </p>
+        </div>
       {:else}
         <div class="dlg-body prefs-body">
           <label class="check">
@@ -66,8 +118,8 @@
             <span>Show grid (canvas dots)</span>
           </label>
           <p class="muted">
-            The full Logisim options — layout, toolbar placement, tick frequency and more — arrive
-            as the simulator is built.
+            Tick frequency and simulation options live in the Simulate menu. More Logisim
+            preferences arrive as the simulator grows.
           </p>
         </div>
       {/if}
@@ -77,7 +129,9 @@
           <button type="button" class="win-btn" onclick={reset}>Reset</button>
         {/if}
         <span class="spacer"></span>
-        <button type="button" class="win-btn default" onclick={ok}>OK</button>
+        <button type="button" class="win-btn default" onclick={ok}>
+          {app.dialog === 'saveAs' ? 'Save' : 'OK'}
+        </button>
         <button type="button" class="win-btn" onclick={close}>Cancel</button>
       </div>
     </div>
@@ -187,6 +241,41 @@
 
   .muted {
     color: #555555;
+  }
+
+  code {
+    font-family: Consolas, 'Courier New', monospace;
+    font-size: 11px;
+  }
+
+  .save-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .save-label {
+    font-size: 12px;
+  }
+
+  .save-input {
+    height: 26px;
+    padding: 0 6px;
+    border: 1px solid #7a7a7a;
+    background: #ffffff;
+    font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
+    font-size: 12px;
+    color: #000000;
+    outline: none;
+  }
+
+  .save-input:focus {
+    border-color: #0078d7;
+    box-shadow: 0 0 0 1px #0078d7;
+  }
+
+  .save-body p {
+    margin: 4px 0 0;
   }
 
   .prefs-body .check {

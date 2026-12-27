@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { app, ZOOM_OPTIONS } from './lib/state.svelte';
+  import { app, ZOOM_OPTIONS, type ToolId } from './lib/state.svelte';
   import { runAction } from './lib/actions';
   import TitleBar from './lib/components/TitleBar.svelte';
   import MenuBar from './lib/components/MenuBar.svelte';
@@ -8,6 +8,7 @@
   import ExplorerToolbar from './lib/components/ExplorerToolbar.svelte';
   import ToolboxToolbar from './lib/components/ToolboxToolbar.svelte';
   import ExplorerTree from './lib/components/ExplorerTree.svelte';
+  import SimTree from './lib/components/SimTree.svelte';
   import AttributesPane from './lib/components/AttributesPane.svelte';
   import ZoomControl from './lib/components/ZoomControl.svelte';
   import Canvas from './lib/components/Canvas.svelte';
@@ -130,16 +131,165 @@
     update();
     mq.addEventListener('change', update);
 
+    const TOOL_KEYS: ToolId[] = ['poke', 'edit', 'text', 'pin-in', 'pin-out', 'not', 'and', 'or'];
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (app.dialog) {
-        app.dialog = null;
-      } else if (app.openMenu) {
-        app.openMenu = null;
-      } else if (app.mobileDrawerOpen || app.mobileMenuOpen) {
-        closeMobileOverlays();
-      } else if (zoomListOpen) {
-        zoomListOpen = false;
+      if (e.key === 'Escape') {
+        if (app.dialog) {
+          app.dialog = null;
+        } else if (app.openMenu) {
+          app.openMenu = null;
+        } else if (app.mobileDrawerOpen || app.mobileMenuOpen) {
+          closeMobileOverlays();
+        } else if (zoomListOpen) {
+          zoomListOpen = false;
+        }
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const typing =
+        !!target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (typing || app.dialog) return;
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) {
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          if (app.hasSelection) {
+            e.preventDefault();
+            app.deleteSelection();
+          }
+        }
+        return;
+      }
+
+      const k = e.key.toLowerCase();
+      if (!e.shiftKey && !e.altKey && k >= '1' && k <= '8') {
+        const tool = TOOL_KEYS[Number(k) - 1];
+        if (tool) {
+          e.preventDefault();
+          app.selectTool(tool);
+        }
+        return;
+      }
+      if (e.altKey) return;
+
+      if (k === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) app.redo();
+        else app.undo();
+        return;
+      }
+      if (k === 'y') {
+        e.preventDefault();
+        app.redo();
+        return;
+      }
+      if (e.shiftKey) {
+        switch (k) {
+          case 's':
+            e.preventDefault();
+            runAction(app, 'file.saveAs');
+            break;
+          case 'w':
+            e.preventDefault();
+            runAction(app, 'file.close');
+            break;
+          case 'arrowup':
+            e.preventDefault();
+            runAction(app, 'edit.raiseTop');
+            break;
+          case 'arrowdown':
+            e.preventDefault();
+            runAction(app, 'edit.lowerBottom');
+            break;
+          default:
+            break;
+        }
+        return;
+      }
+
+      switch (k) {
+        case 's':
+          e.preventDefault();
+          runAction(app, 'file.save');
+          break;
+        case 'o':
+          e.preventDefault();
+          runAction(app, 'file.open');
+          break;
+        case 'n':
+          e.preventDefault();
+          runAction(app, 'file.new');
+          break;
+        case 'c':
+          if (app.hasSelection) {
+            e.preventDefault();
+            runAction(app, 'edit.copy');
+          }
+          break;
+        case 'x':
+          if (app.hasSelection) {
+            e.preventDefault();
+            runAction(app, 'edit.cut');
+          }
+          break;
+        case 'v':
+          if (app.canPaste) {
+            e.preventDefault();
+            runAction(app, 'edit.paste');
+          }
+          break;
+        case 'a':
+          e.preventDefault();
+          runAction(app, 'edit.selectAll');
+          break;
+        case 'd':
+          if (app.hasSelection) {
+            e.preventDefault();
+            runAction(app, 'edit.duplicate');
+          }
+          break;
+        case 'e':
+          e.preventDefault();
+          runAction(app, 'sim.toggleRun');
+          break;
+        case 'r':
+          e.preventDefault();
+          runAction(app, 'sim.reset');
+          break;
+        case 'i':
+          if (!app.simEnabled) {
+            e.preventDefault();
+            runAction(app, 'sim.step');
+          }
+          break;
+        case 'k':
+          e.preventDefault();
+          runAction(app, 'sim.toggleTicks');
+          break;
+        case 't':
+          e.preventDefault();
+          runAction(app, 'sim.tickOnce');
+          break;
+        case 'arrowup':
+          if (app.selComponents.length > 0) {
+            e.preventDefault();
+            runAction(app, 'edit.raise');
+          }
+          break;
+        case 'arrowdown':
+          if (app.selComponents.length > 0) {
+            e.preventDefault();
+            runAction(app, 'edit.lower');
+          }
+          break;
+        default:
+          break;
       }
     };
     window.addEventListener('keydown', onKey);
@@ -266,7 +416,11 @@
           {#if app.explorerView === 'toolbox'}
             <ToolboxToolbar />
           {:else}
-            <span class="sim-strip-label">Simulation hierarchy</span>
+            <span class="sim-strip-label">
+              {app.simEnabled
+                ? `Simulation — tick ${app.simResult ? app.simMemory.ticks : 0}`
+                : 'Simulation paused'}
+            </span>
           {/if}
         </div>
 
@@ -274,16 +428,7 @@
           {#if app.explorerView === 'toolbox'}
             <ExplorerTree />
           {:else}
-            <div class="sim-view">
-              <div class="sim-root">
-                <img class="px" src="/img/tree-closed.png" alt="" width="16" height="16" />
-                <span>{app.projectLabel}</span>
-              </div>
-              <p>
-                The simulation hierarchy appears here once the simulator engine lands in
-                Milestone 1.
-              </p>
-            </div>
+            <SimTree />
           {/if}
         </div>
 
@@ -388,30 +533,6 @@
     background: #ffffff;
     border-left: 1px solid #828790;
     overflow: hidden;
-  }
-
-  .sim-view {
-    padding: 12px 12px 8px;
-    font-family: Tahoma, 'Segoe UI', Verdana, sans-serif;
-    font-size: 11px;
-    line-height: 1.5;
-    color: #444444;
-  }
-
-  .sim-root {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    color: #000000;
-    margin-bottom: 8px;
-  }
-
-  .sim-root img {
-    display: block;
-  }
-
-  .sim-view p {
-    margin: 0;
   }
 
   .hsplit {

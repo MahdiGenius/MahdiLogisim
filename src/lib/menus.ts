@@ -32,6 +32,19 @@ export const TICK_FREQUENCIES = [
 export const tickFrequencyLabel = formatHz;
 
 export function buildMenus(app: AppState): MenuDef[] {
+  const cur = app.currentCircuit;
+  const hasItems = cur.comps.length > 0 || cur.wires.length > 0;
+  const hasSel = app.hasSelection;
+  const hasCompSel = app.selComponents.length > 0;
+
+  const recentItems: MenuItemDef[] =
+    app.recent.length === 0
+      ? [{ label: '(None)', disabled: true }]
+      : app.recent.map((r) => ({
+          label: `${r.name}.circ`,
+          action: `file.openRecent:${encodeURIComponent(r.name)}`,
+        }));
+
   return [
     {
       id: 'file',
@@ -42,7 +55,7 @@ export function buildMenus(app: AppState): MenuDef[] {
         {
           label: 'Open Recent',
           kind: 'submenu',
-          items: [{ label: '(None)', disabled: true }],
+          items: recentItems,
         },
         SEP,
         { label: 'Close', accel: 'Ctrl+Shift+W', action: 'file.close' },
@@ -61,23 +74,54 @@ export function buildMenus(app: AppState): MenuDef[] {
       id: 'edit',
       label: 'Edit',
       items: [
-        { label: "Can't Undo", accel: 'Ctrl+Z', disabled: true },
+        {
+          label: app.canUndo ? `Undo ${app.undoLabel}` : "Can't Undo",
+          accel: 'Ctrl+Z',
+          disabled: !app.canUndo,
+          action: 'edit.undo',
+        },
+        {
+          label: app.canRedo ? `Redo ${app.redoLabel}` : "Can't Redo",
+          accel: 'Ctrl+Y',
+          disabled: !app.canRedo,
+          action: 'edit.redo',
+        },
         SEP,
-        { label: 'Cut', accel: 'Ctrl+X', disabled: true },
-        { label: 'Copy', accel: 'Ctrl+C', disabled: true },
-        { label: 'Paste', accel: 'Ctrl+V', disabled: true },
+        { label: 'Cut', accel: 'Ctrl+X', disabled: !hasSel, action: 'edit.cut' },
+        { label: 'Copy', accel: 'Ctrl+C', disabled: !hasSel, action: 'edit.copy' },
+        { label: 'Paste', accel: 'Ctrl+V', disabled: !app.canPaste, action: 'edit.paste' },
         SEP,
-        { label: 'Delete', accel: 'Delete', disabled: true },
-        { label: 'Duplicate', accel: 'Ctrl+D', disabled: true },
-        { label: 'Select All', accel: 'Ctrl+A', disabled: true },
+        { label: 'Delete', accel: 'Delete', disabled: !hasSel, action: 'edit.delete' },
+        { label: 'Duplicate', accel: 'Ctrl+D', disabled: !hasSel, action: 'edit.duplicate' },
+        { label: 'Select All', accel: 'Ctrl+A', disabled: !hasItems, action: 'edit.selectAll' },
         SEP,
-        { label: 'Raise Selection', accel: 'Ctrl+Up', disabled: true },
-        { label: 'Lower Selection', accel: 'Ctrl+Down', disabled: true },
-        { label: 'Raise To Top', accel: 'Ctrl+Shift+Up', disabled: true },
-        { label: 'Lower To Bottom', accel: 'Ctrl+Shift+Down', disabled: true },
+        {
+          label: 'Raise Selection',
+          accel: 'Ctrl+Up',
+          disabled: !hasCompSel,
+          action: 'edit.raise',
+        },
+        {
+          label: 'Lower Selection',
+          accel: 'Ctrl+Down',
+          disabled: !hasCompSel,
+          action: 'edit.lower',
+        },
+        {
+          label: 'Raise To Top',
+          accel: 'Ctrl+Shift+Up',
+          disabled: !hasCompSel,
+          action: 'edit.raiseTop',
+        },
+        {
+          label: 'Lower To Bottom',
+          accel: 'Ctrl+Shift+Down',
+          disabled: !hasCompSel,
+          action: 'edit.lowerBottom',
+        },
         SEP,
-        { label: 'Add Vertex', disabled: true },
-        { label: 'Remove Vertex', disabled: true },
+        { label: 'Add Vertex', disabled: !app.canAddVertex, action: 'edit.addVertex' },
+        { label: 'Remove Vertex', disabled: !app.canRemoveVertex, action: 'edit.removeVertex' },
       ],
     },
     {
@@ -162,7 +206,7 @@ export function buildMenus(app: AppState): MenuDef[] {
           kind: 'submenu',
           items: TICK_FREQUENCIES.map((f) => ({
             label: tickFrequencyLabel(f),
-            checked: app.tickFrequency === f,
+            checked: Math.abs(app.tickFrequency - f) < 1e-9,
             radio: true,
             action: `sim.freq:${f}`,
           })),

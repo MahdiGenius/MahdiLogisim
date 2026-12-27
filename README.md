@@ -4,7 +4,7 @@
 
 [![Live app](https://img.shields.io/badge/live-mahdilogisim.pages.dev-0078d7)](https://mahdilogisim.pages.dev)
 [![License: GPL v2](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
-[![Status: Milestone 0](https://img.shields.io/badge/status-Milestone%200-orange)](#roadmap)
+[![Status: Milestone 1](https://img.shields.io/badge/status-Milestone%201-orange)](#roadmap)
 
 A browser-based (PWA) rebuild of **Logisim 2.7.2** for first-stage Computer Techniques
 Engineering students at **Al-Safwa University** — and anyone who wants the familiar
@@ -23,37 +23,97 @@ classic Logisim look and workflow without installing Java.
 
 </div>
 
-## Status — Milestone 0
+## Status — Milestone 1
 
-This first milestone delivers the foundation and the complete interface shell:
+Milestone 1 delivers the core simulator, editing tools and local files, on top of the
+Milestone 0 shell:
 
-- **Desktop UI mirroring Logisim 2.7.2** — title bar, menu bar (File, Edit, Project,
-  Simulate, Window, Help), main toolbar, Explorer toolbar, toolbox toolbar, project
-  explorer tree, Attributes pane, zoom control and dotted canvas surface. The original
-  Logisim icons are used under the GPLv2 so the interface matches the reference
-  application pixel-for-pixel.
-- **Working controls** — explorer selection and library expand/collapse, full menu
-  hierarchy with submenus and check marks, About and Preferences dialogs, zoom spinner
-  and zoom presets (20%–400%), grid toggle, toolbox/simulation explorer views, pane
-  splitters, and a transient status toast.
-- **Mobile shell** — responsive layout for phones with a scrollable toolbar, zoom bar,
-  Explorer/Attributes slide-over drawer, and a touch-friendly application menu sheet.
-- **PWA foundation** — web manifest, icons and service-worker precache for offline use.
-- **Cloudflare Pages deployment** — builds with `npm run build`, output directory `dist`.
+- **Circuit editing** — place and wire components on the dotted sheet, select and
+  multi-select (Shift-click, marquee), drag-move, copy/cut/paste/duplicate/delete,
+  raise/lower and z-order, add/remove wire vertices, drag wire endpoints, and snapshot
+  undo/redo for every edit.
+- **Components** — NOT, Buffer, AND, OR, NAND, NOR, XOR, XNOR, Odd Parity and Even
+  Parity gates (Facing, Number Of Inputs, Data Bits, Gate Size, Output Value, Negate,
+  Label, Label Font); Pin (input, output, tristate), Probe, Clock, Constant, Power,
+  Ground, Pull Resistor, LED and Button. Each component's attributes are edited live in
+  the Attributes pane.
+- **Simulation engine** — bit-bundle nets with junction merging, width checks, tri-state
+  and error propagation, fixed-point settling with oscillation detection, persistent
+  component state, Poke press/release, live wire and port coloring, Probe/LED readouts,
+  simulation enable/disable, reset, single step when paused, single tick and clock
+  ticking.
+- **Canvas & view** — pan, zoom (20%–400%), grid toggle, context menu (right-click on
+  desktop, long-press on touch), ghost previews while dragging, and early touch support:
+  tap to place/poke, pinch zoom, touch pan, marquee and long-press context menu.
+- **Explorer & attributes** — dynamic Attributes pane for a component, a wire, multiple
+  selection, project and circuit; project explorer and a live Simulation hierarchy tree
+  (desktop sidebar and mobile drawer, which closes after picking a tool/selection).
+- **Files & persistence** — local autosave (IndexedDB) restored on reload, recent files
+  list, `.circ` export (`Save` / `Save As…`) and import (`Open…`) compatible with real
+  Logisim 2.7.2 for the supported components, with a warning when unsupported parts are
+  skipped.
+- **Desktop and mobile shell** — Logisim 2.7.2 layout, original icons, menus, About
+  0.2.0 / Preferences / Save As dialogs, mobile menu sheet and Explorer/Attributes
+  drawer, and the offline PWA foundation.
 
-> The circuit canvas currently shows the dotted grid only. The circuit model, simulator,
-> gates, wires, pins, LED, clock, editing tools, undo/redo and `.circ` save/load arrive in
-> **Milestone 1** (see below).
+> Remaining Logisim libraries, subcircuits, the appearance editor and full `.circ`
+> round-tripping arrive in **Milestones 2–3** (see the roadmap below). Final touch
+> polish (loupe, etc.) and device testing are scheduled for **Milestone 4**.
+
+### Using Milestone 1
+
+- **Tools:** Poke (press/click pins, buttons and clocks), Edit (select, move, wire
+  endpoints, marquee), Wiring (click-click chain or drag between points), and placement
+  tools from the explorer library or the default toolbar. After placing a component the
+  tool switches to Edit, matching Logisim's default preference.
+- **Simulation:** enable/disable from the Simulate menu, step when disabled, reset,
+  tick clocks manually (`Tick Once`) or run the ticker. Wire colors follow Logisim's
+  conventions (dark green 0, bright green 1, blue floating, red error, black unknown).
+- **Files:** `Save` downloads `<project>.circ`; the first save without a file name opens
+  Save As. `Open…` reads `.circ` files through the browser file picker. Work is also
+  autosaved locally (IndexedDB) and the last session is restored on reload; recent files
+  stay in local storage. Nothing is uploaded anywhere.
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+1` … `Ctrl+8` | Poke, Edit, Text, Pin (in), Pin (out), NOT, AND, OR tools |
+| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / Redo / Redo |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
+| `Ctrl+O` / `Ctrl+N` / `Ctrl+Shift+W` | Open / New / Close project |
+| `Ctrl+C` `Ctrl+X` `Ctrl+V` `Ctrl+A` `Ctrl+D` | Copy, Cut, Paste, Select All, Duplicate |
+| `Delete` / `Backspace` | Delete selection |
+| `Ctrl+E` / `Ctrl+R` / `Ctrl+I` | Toggle simulation / Reset simulation / Step when disabled |
+| `Ctrl+K` / `Ctrl+T` | Toggle ticks / Tick once |
+| `Ctrl+Up` / `Ctrl+Down` | Raise / lower selection (`+Shift` = top / bottom) |
+| `Esc` | Close menu/dialog/context menu, cancel wire chain or gesture |
+
+Mouse: right-click (or `Ctrl`+click) opens the context menu, middle-drag pans, the wheel
+scrolls, and `Ctrl`+wheel zooms. Touch: pinch to zoom, drag to pan, long-press for the
+context menu, tap to place or poke.
+
+### `.circ` compatibility (Milestone 1)
+
+Exported files use Logisim's XML format (`project source="2.7.2"`, library indices,
+`<main>`, `<options>`, `<mappings>`, `<toolbar>`, circuit `<a>` attributes and component
+`<comp>`/`<wire>` elements) and omit default attribute values like Logisim does.
+Import accepts real Logisim 2.7.2 project files for the supported Milestone 1
+components (for example, the `xor.circ` sample from the Logisim documentation loads with
+8 components and 17 wires). Components from later milestones (subcircuit instances, Text labels, memory,
+plexers, etc.) are skipped with a visible warning, and the project is marked modified
+so saving never silently drops them. Subcircuits, the appearance editor and complete
+round-tripping are planned for Milestones 2–3.
 
 ## Roadmap
 
 | Milestone | Scope | Status |
 |---|---|---|
 | **M0 — Foundation & UI shell** | Repository, Vite + Svelte 5 + TypeScript + PWA, Swing-style theme, full menus/toolbars/explorer/attributes, grid canvas, mobile shell, first Cloudflare Pages deployment. | ✅ Done |
-| **M1 — Core simulator & editing** | Circuit model, bit bundles, wires and junctions, gates, pins, LED, clock, constants, Poke/Edit/Wiring/Text tools, selection/move/delete, copy/paste, undo/redo, local save + partial `.circ` import/export. | Planned |
+| **M1 — Core simulator & editing** | Circuit model, bit bundles, wires and junctions, gates, pins, LED, clock, constants, Poke/Edit/Wiring/Text tools, selection/move/delete, copy/paste, undo/redo, local save + partial `.circ` import/export. | ✅ Done |
 | **M2 — Full libraries** | All remaining Logisim 2.7.2 bundled libraries — Wiring extras, Plexers, Arithmetic, Memory (flip-flops, registers, counters, RAM/ROM), Input/Output, TTL — with attribute dialogs. | Planned |
 | **M3 — Subcircuits & full `.circ`** | Subcircuits, appearance editor, project/circuit operations, project options, complete `.circ` round-trip with real Logisim files, Analyze Circuit. | Planned |
-| **M4 — Touch polish & launch** | Full touch adaptations (pinch zoom, pan, loupe, long-press context menu), offline PWA polish, device testing, README, **v1.0**. | Planned |
+| **M4 — Touch polish & launch** | Final touch polish (loupe, device testing), offline PWA polish, README, **v1.0**. | Planned |
 
 Known limitations by design: external JAR libraries are not supported (bundled libraries
 only), and there is no account system or cloud sync — students export their own backups.
@@ -73,7 +133,7 @@ npm run preview   # serve the production build locally (http://localhost:4173)
 ### Tech stack
 
 - [Svelte 5](https://svelte.dev) (runes) + [Vite](https://vite.dev) + TypeScript
-- Canvas 2D for the circuit canvas (later milestones)
+- Canvas 2D custom circuit renderer (no Java/CheerpJ)
 - [vite-plugin-pwa](https://vite-pwa-org.netlify.app) for the manifest and offline precache
 - Hosted on [Cloudflare Pages](https://pages.cloudflare.com): build command `npm run build`,
   output directory `dist`
@@ -83,15 +143,25 @@ npm run preview   # serve the production build locally (http://localhost:4173)
 ```
 public/                  Original Logisim icons, PWA icons, tree icons, favicon
 src/
-  App.svelte             Desktop and mobile application shell
+  App.svelte             Desktop and mobile application shell + global shortcuts
   app.css                Swing "Metal" theme recreation
   lib/
-    state.svelte.ts      Application state (runes): project, selection, view options
+    state.svelte.ts      Application state (runes): project, undo/redo, sim, files
     actions.ts           Central menu/toolbar action dispatcher
     menus.ts             Complete Logisim 2.7.2 menu tree
     libraries.ts         Library catalog and toolbox ordering
-    components/          TitleBar, MenuBar, toolbars, ExplorerTree, AttributesPane,
-                         Canvas, ZoomControl, DialogHost, MobileDrawer, MobileMenu
+    sim/
+      value.ts           Bit-bundle values, colors, radix helpers
+      model.ts           Project/circuit/component/wire data model
+      library.ts         Component definitions, attributes, ports, bounds
+      engine.ts          Net builder, simulation solver, poke, ticks
+      paint.ts           Canvas 2D painting of all Milestone 1 components
+      circ.ts            Logisim .circ XML parser and serializer
+      storage.ts         Local autosave/recent/preferences storage
+      fileOps.ts         Browser download and file-picker helpers
+    components/          TitleBar, MenuBar, toolbars, ExplorerTree, SimTree,
+                         AttributesPane, Canvas, ZoomControl, DialogHost,
+                         MobileDrawer, MobileMenu
 DESIGN.md                Design document (Arabic)
 LICENSE                  GNU General Public License v2
 ```

@@ -2,9 +2,44 @@
   import { app } from '../state.svelte';
   import { runAction } from '../actions';
   import ExplorerTree from './ExplorerTree.svelte';
+  import SimTree from './SimTree.svelte';
   import AttributesPane from './AttributesPane.svelte';
 
   let tab = $state<'explorer' | 'attributes'>(app.mobileDrawerTab);
+
+  // Close the drawer after picking a tool, switching circuits, or selecting a
+  // component (e.g. from the simulation tree), so the canvas is visible again.
+  let lastTool = app.selectedTool;
+  let lastCircuit = app.currentCircuitName;
+  let lastSelComps = app.selComponents.join('|');
+  let lastSelWires = app.selWires.join('|');
+
+  $effect(() => {
+    const open = app.mobileDrawerOpen;
+    const tool = app.selectedTool;
+    const circuit = app.currentCircuitName;
+    const selComps = app.selComponents.join('|');
+    const selWires = app.selWires.join('|');
+    if (!open) {
+      lastTool = tool;
+      lastCircuit = circuit;
+      lastSelComps = selComps;
+      lastSelWires = selWires;
+      return;
+    }
+    if (
+      tool !== lastTool ||
+      circuit !== lastCircuit ||
+      selComps !== lastSelComps ||
+      selWires !== lastSelWires
+    ) {
+      app.mobileDrawerOpen = false;
+    }
+    lastTool = tool;
+    lastCircuit = circuit;
+    lastSelComps = selComps;
+    lastSelWires = selWires;
+  });
 
   function close() {
     app.mobileDrawerOpen = false;
@@ -98,13 +133,7 @@
         {#if app.explorerView === 'toolbox'}
           <ExplorerTree scale={2} />
         {:else}
-          <div class="d-sim">
-            <img class="px" src="/img/tree-closed.png" alt="" width="32" height="32" />
-            <p>
-              Simulation tree — the running circuit hierarchy appears here once the simulator
-              engine lands in Milestone 1.
-            </p>
-          </div>
+          <SimTree scale={2} />
         {/if}
       </div>
     {:else}
@@ -242,19 +271,6 @@
     background: #ffffff;
     border-left: 1px solid #828790;
     overflow: hidden;
-  }
-
-  .d-sim {
-    padding: 18px 14px;
-    font-family: 'Segoe UI', Tahoma, Arial, sans-serif;
-    font-size: 13px;
-    line-height: 1.5;
-    color: #444444;
-  }
-
-  .d-sim img {
-    display: block;
-    margin-bottom: 8px;
   }
 
   .d-attrs {

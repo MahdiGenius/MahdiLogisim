@@ -1,15 +1,96 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { app, MAX_ZOOM, MIN_ZOOM } from '../state.svelte';
+  import {
+    TOOL_PLACEMENTS,
+    gateInputs,
+    getCompDef,
+    type CompDef,
+    type ToolId,
+    type ToolPlacement,
+  } from '../sim/library';
+  import { buildTopology } from '../sim/engine';
+  import {
+    boundsExpand,
+    boundsIntersect,
+    wireBounds,
+    wireNear,
+    type AttrValue,
+    type ComponentData,
+    type WireData,
+  } from '../sim/model';
+  import {
+    componentBounds,
+    componentContains,
+    drawSelectionHandles,
+    paintCircuit,
+    paintGhostAt,
+    type PaintEnv,
+  } from '../sim/paint';
 
   let host: HTMLDivElement;
   let canvas: HTMLCanvasElement;
+  let menuEl: HTMLDivElement | undefined = $state();
   let ctx: CanvasRenderingContext2D | null = null;
 
   let cssW = $state(0);
   let cssH = $state(0);
   let dpr = $state(1);
   let raf = 0;
+
+  type Pt = { x: number; y: number };
+  type Seg = { x1: number; y1: number; x2: number; y2: number };
+
+  // ---------------------------------------------------------------------------
+  // Interaction visuals (reactive so the canvas redraws on change)
+  // ---------------------------------------------------------------------------
+
+  let ghostMoves = $state.raw<Map<string, { x: number; y: number }> | null>(null);
+  let hiddenWireIdx = $state.raw<Set<number> | null>(null);
+  let ghostWires = $state.raw<Seg[] | null>(null);
+  let dragWirePreview = $state.raw<Seg[] | null>(null);
+  let marquee = $state<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  let previewFrom = $state<Pt | null>(null);
+  let previewTo = $state<Pt | null>(null);
+  let hoverPt = $state<Pt | null>(null);
+  let ctxMenu = $state.raw<CtxMenu | null>(null);
+
+  interface CtxItem {
+    label?: string;
+    sep?: boolean;
+    disabled?: boolean;
+    run?: () => void;
+  }
+  interface CtxMenu {
+    left: number;
+    top: number;
+    items: CtxItem[];
+  }
+
+  interface DragSnap {
+    comps: { id: string; x: number; y: number }[];
+    wires: { id: string; idx: number; x1: number; y1: number; x2: number; y2: number }[];
+  }
+  interface DragWireState {
+    wireId: string;
+    end: 'start' | 'end';
+  }
+  interface MarqueeBase {
+    comps: string[];
+    wires: string[];
+    shift: boolean;
+  }
+
+  const cursor = $derived.by(() => {
+    const t = app.selectedTool;
+    if (TOOL_PLACEMENTS[t] || t === 'wiring') return 'crosshair';
+    if (t === 'text') return 'text';
+    return 'default';
+  });
+
+  // ---------------------------------------------------------------------------
+  // Drawing
+  // ---------------------------------------------------------------------------
 
   function scheduleDraw() {
     if (raf) return;
@@ -19,20 +100,38 @@
     });
   }
 
-  function draw() {
-    if (!ctx || !canvas) return;
-    const w = cssW;
-    const h = cssH;
-    const d = dpr;
-    ctx.setTransform(d, 0, 0, d, 0, 0);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, w, h);
-    if (!app.showGrid || w <= 0 || h <= 0) return;
+  function strokeSegs(c: CanvasRenderingContext2D, segs: Seg[], css: string, width: number, dash?: number[]) {
+    if (segs.length === 0) return;
+    c.save();
+    c.strokeStyle = css;
+    c.lineWidth = width;
+    c.lineCap = 'butt';
+    if (dash) c.setLineDash(dash);
+    c.beginPath();
+    for (const s of segs) {
+      c.moveTo(s.x1, s.y1);
+      c.lineTo(s.x2, s.y2);
+    }
+    c.stroke();
+    c.restore();
+  }
 
+  function ghostAttrs(def: CompDef, pl: ToolPlacement): Record<string, AttrValue> {
+    const attrs: Record<string, AttrValue> = { ...def.defaults, ...(pl.overrides ?? {}) };
+    if (def.gateAttrs) {
+      const n = gateInputs(attrs);
+      for (let i = 0; i < n; i++) {
+        if (!(`negate${i}` in attrs)) attrs[`negate${i}`] = false;
+      }
+    }
+    return attrs;
+  }
+
+  function drawGrid(w: number, h: number) {
+    if (!ctx || !app.showGrid) return;
     const scale = app.zoom / 100;
     const step = 10 * scale;
     if (step < 1.5) return;
-
     const panX = app.panX;
     const panY = app.panY;
     const ix0 = Math.ceil(-panX / step);
@@ -51,6 +150,83 @@
     }
   }
 
+  function draw() {
+    if (!ctx || !canvas) return;
+    const w = cssW;
+    const h = cssH;
+    const d = dpr;
+    ctx.setTransform(d, 0, 0, d, 0, 0);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    if (w <= 0 || h <= 0) return;
+
+    drawGrid(w, h);
+
+    const scale = app.zoom / 100;
+    const circuit = app.currentCircuit;
+    const res = app.simResult;
+    const topo = res ? res.topo : buildTopology(circuit);
+    const env: PaintEnv = {
+      topo,
+      values: res ? res.values : [],
+      memory: app.simMemory,
+      showState: app.simEnabled,
+      selComps: app.selComponents.length > 0 ? new Set(app.selComponents) : undefined,
+      selWires: app.selWires.length > 0 ? new Set(app.selWires) : undefined,
+      ghostMoves: ghostMoves ?? undefined,
+      hiddenWires: hiddenWireIdx ?? undefined,
+    };
+
+    ctx.setTransform(d * scale, 0, 0, d * scale, d * app.panX, d * app.panY);
+
+    paintCircuit(ctx, circuit, env);
+
+    if (app.selectedTool === 'edit') {
+      drawSelectionHandles(ctx, circuit, env);
+    }
+
+    // Wire segments of a selection being dragged.
+    if (ghostWires && ghostWires.length > 0) {
+      strokeSegs(ctx, ghostWires, '#808080', 3, [4, 3]);
+    }
+
+    // Wire endpoint drag preview.
+    if (dragWirePreview && dragWirePreview.length > 0) {
+      strokeSegs(ctx, dragWirePreview, '#808080', 3);
+    }
+
+    // Wiring tool preview.
+    if (previewFrom && previewTo) {
+      const segs = segmentsBetween(previewFrom, previewTo);
+      if (segs.length > 0) strokeSegs(ctx, segs, '#808080', 3);
+    }
+
+    // Placement ghost.
+    const pl = TOOL_PLACEMENTS[app.selectedTool];
+    if (pl && hoverPt) {
+      const def = getCompDef(pl.lib, pl.name);
+      if (def) {
+        paintGhostAt(ctx, def, ghostAttrs(def, pl), hoverPt.x, hoverPt.y, '#808080');
+      }
+    }
+
+    // Rubber-band selection rectangle.
+    if (marquee) {
+      const mx = Math.min(marquee.x1, marquee.x2);
+      const my = Math.min(marquee.y1, marquee.y2);
+      const mw = Math.abs(marquee.x2 - marquee.x1);
+      const mh = Math.abs(marquee.y2 - marquee.y1);
+      ctx.save();
+      ctx.lineWidth = 1 / scale;
+      ctx.strokeStyle = '#000000';
+      ctx.setLineDash([3 / scale, 3 / scale]);
+      ctx.strokeRect(mx, my, mw, mh);
+      ctx.restore();
+    }
+
+    ctx.setTransform(d, 0, 0, d, 0, 0);
+  }
+
   function resize() {
     if (!host || !canvas) return;
     const rect = host.getBoundingClientRect();
@@ -63,23 +239,167 @@
     draw();
   }
 
-  // Redraw whenever the view or grid changes.
+  // Redraw whenever the project, simulation or view changes.
   $effect(() => {
+    void app.project;
+    void app.currentCircuitName;
     void app.zoom;
     void app.panX;
     void app.panY;
     void app.showGrid;
+    void app.simEnabled;
+    void app.simResult;
+    void app.simMemory;
+    void app.selComponents;
+    void app.selWires;
+    void app.selectedTool;
+    void ghostMoves;
+    void hiddenWireIdx;
+    void ghostWires;
+    void dragWirePreview;
+    void marquee;
+    void previewFrom;
+    void previewTo;
+    void hoverPt;
     void cssW;
     void cssH;
     void dpr;
     scheduleDraw();
   });
 
-  type Pt = { x: number; y: number };
+  // Leaving wiring mode cancels any pending chain.
+  $effect(() => {
+    const t = app.selectedTool;
+    if (!TOOL_PLACEMENTS[t]) hoverPt = null;
+    if (t !== 'wiring' && chainAnchor !== null) {
+      chainAnchor = null;
+      previewFrom = null;
+      previewTo = null;
+      if (mode === 'wiring' || mode === 'chain') mode = 'none';
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Geometry helpers
+  // ---------------------------------------------------------------------------
+
+  function toWorld(clientX: number, clientY: number): Pt {
+    const rect = canvas.getBoundingClientRect();
+    const scale = app.zoom / 100;
+    return {
+      x: (clientX - rect.left - app.panX) / scale,
+      y: (clientY - rect.top - app.panY) / scale,
+    };
+  }
+
+  function snapPt(p: Pt): Pt {
+    return { x: Math.round(p.x / 10) * 10, y: Math.round(p.y / 10) * 10 };
+  }
+
+  function segmentsBetween(a: Pt, b: Pt): Seg[] {
+    if (a.x === b.x && a.y === b.y) return [];
+    if (a.x === b.x || a.y === b.y) return [{ x1: a.x, y1: a.y, x2: b.x, y2: b.y }];
+    const preferH = Math.abs(b.x - a.x) >= Math.abs(b.y - a.y);
+    if (preferH) {
+      return [
+        { x1: a.x, y1: a.y, x2: b.x, y2: a.y },
+        { x1: b.x, y1: a.y, x2: b.x, y2: b.y },
+      ];
+    }
+    return [
+      { x1: a.x, y1: a.y, x2: a.x, y2: b.y },
+      { x1: a.x, y1: b.y, x2: b.x, y2: b.y },
+    ];
+  }
+
+  function movedWireSegments(w: WireData, end: 'start' | 'end', nx: number, ny: number): Seg[] {
+    const fx = end === 'start' ? w.x2 : w.x1;
+    const fy = end === 'start' ? w.y2 : w.y1;
+    if (fx === nx && fy === ny) return [];
+    if (fx === nx || fy === ny) return [{ x1: fx, y1: fy, x2: nx, y2: ny }];
+    const horiz = w.y1 === w.y2;
+    if (horiz) {
+      return [
+        { x1: fx, y1: fy, x2: nx, y2: fy },
+        { x1: nx, y1: fy, x2: nx, y2: ny },
+      ];
+    }
+    return [
+      { x1: fx, y1: fy, x2: fx, y2: ny },
+      { x1: fx, y1: ny, x2: nx, y2: ny },
+    ];
+  }
+
+  function compHit(wx: number, wy: number): ComponentData | null {
+    const comps = app.currentCircuit.comps;
+    for (let i = comps.length - 1; i >= 0; i--) {
+      if (componentContains(comps[i], app.simMemory, wx, wy)) return comps[i];
+    }
+    return null;
+  }
+
+  function wireHit(wx: number, wy: number): WireData | null {
+    const tol = Math.max(3, 5 / (app.zoom / 100));
+    const wires = app.currentCircuit.wires;
+    for (let i = wires.length - 1; i >= 0; i--) {
+      if (wireNear(wires[i], wx, wy, tol)) return wires[i];
+    }
+    return null;
+  }
+
+  function wireEndpointHit(wx: number, wy: number): DragWireState | null {
+    if (app.selWires.length === 0) return null;
+    const tol = 6 / (app.zoom / 100);
+    const wires = app.currentCircuit.wires;
+    for (const id of app.selWires) {
+      const w = wires.find((x) => x.id === id);
+      if (!w) continue;
+      if (Math.hypot(wx - w.x1, wy - w.y1) <= tol) return { wireId: id, end: 'start' };
+      if (Math.hypot(wx - w.x2, wy - w.y2) <= tol) return { wireId: id, end: 'end' };
+    }
+    return null;
+  }
+
+  function reduceSelectionTo(target: { kind: 'comp' | 'wire'; id: string }) {
+    if (target.kind === 'comp') app.setSelection([target.id], []);
+    else app.setSelection([], [target.id]);
+  }
+
+  function toggleCompSel(id: string) {
+    const cs = new Set(app.selComponents);
+    if (cs.has(id)) cs.delete(id);
+    else cs.add(id);
+    app.setSelection([...cs], [...app.selWires]);
+  }
+
+  function toggleWireSel(id: string) {
+    const ws = new Set(app.selWires);
+    if (ws.has(id)) ws.delete(id);
+    else ws.add(id);
+    app.setSelection([...app.selComponents], [...ws]);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pointer state machine
+  // ---------------------------------------------------------------------------
+
+  type Mode =
+    | 'none'
+    | 'pan'
+    | 'pinch'
+    | 'tapOrPan'
+    | 'poke'
+    | 'dragSel'
+    | 'dragWire'
+    | 'marquee'
+    | 'wiring'
+    | 'chain';
+
   const pointers = new Map<number, Pt>();
-  let mode: 'none' | 'pan' | 'pinch' = 'none';
+  let mode: Mode = 'none';
   let startClient: Pt = { x: 0, y: 0 };
   let startPan: Pt = { x: 0, y: 0 };
+  let pressClient: Pt = { x: 0, y: 0 };
   let pinchStartDist = 1;
   let pinchStartMid: Pt = { x: 0, y: 0 };
   let pinchStartZoom = 100;
@@ -87,6 +407,24 @@
   let moved = false;
   let longFired = false;
   let longTimer: ReturnType<typeof setTimeout> | undefined;
+  let longPressPoint: Pt = { x: 0, y: 0 };
+
+  let activePoke: { token: import('../sim/engine').PokeToken; compId: string } | null = null;
+  let dragSnap: DragSnap | null = null;
+  let dragStartWorld: Pt = { x: 0, y: 0 };
+  let dragMoved = false;
+  let dragDx = 0;
+  let dragDy = 0;
+  let reduceAfterClick: { kind: 'comp' | 'wire'; id: string } | null = null;
+  let dragWireState: DragWireState | null = null;
+  let marqueeBase: MarqueeBase | null = null;
+  let wireDragStart: Pt | null = null;
+  let chainAnchor: Pt | null = null;
+
+  // Single-touch tap fallbacks (poke / place / text).
+  let tapMode: 'poke' | 'place' | 'text' | null = null;
+  let tapWorld: Pt | null = null;
+  let tapTool: ToolId | null = null;
 
   function clearLongTimer() {
     if (longTimer !== undefined) {
@@ -113,8 +451,203 @@
     startPan = { x: app.panX, y: app.panY };
   }
 
+  function clearDragVisuals() {
+    ghostMoves = null;
+    hiddenWireIdx = null;
+    ghostWires = null;
+    dragSnap = null;
+    dragMoved = false;
+    dragDx = 0;
+    dragDy = 0;
+  }
+
+  function clearWiringState() {
+    chainAnchor = null;
+    previewFrom = null;
+    previewTo = null;
+    wireDragStart = null;
+  }
+
+  function cancelActiveGesture() {
+    clearLongTimer();
+    if (activePoke) {
+      app.cancelPokePress(activePoke);
+      activePoke = null;
+    }
+    clearDragVisuals();
+    reduceAfterClick = null;
+    if (dragWireState) {
+      dragWireState = null;
+      dragWirePreview = null;
+    }
+    hiddenWireIdx = null;
+    marquee = null;
+    marqueeBase = null;
+    if (mode === 'wiring' || mode === 'chain') clearWiringState();
+    tapMode = null;
+    tapWorld = null;
+    tapTool = null;
+    mode = 'none';
+  }
+
+  function armLongPress(e: PointerEvent) {
+    clearLongTimer();
+    if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
+    longPressPoint = { x: e.clientX, y: e.clientY };
+    longTimer = setTimeout(() => {
+      if (moved || longFired || pointers.size !== 1) return;
+      if (app.selectedTool !== 'edit') return;
+      longFired = true;
+      moved = true;
+      const pt = longPressPoint;
+      cancelActiveGesture();
+      onContextAt(pt.x, pt.y);
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') navigator.vibrate(12);
+    }, 550);
+  }
+
+  function beginPinch(a: Pt, b: Pt) {
+    clearLongTimer();
+    mode = 'pinch';
+    moved = true;
+    pinchStartDist = Math.max(12, Math.hypot(a.x - b.x, a.y - b.y));
+    pinchStartMid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    pinchStartZoom = app.zoom;
+    pinchStartPan = { x: app.panX, y: app.panY };
+  }
+
+  function beginDragSel(w: Pt) {
+    const comps: DragSnap['comps'] = [];
+    const wires: DragSnap['wires'] = [];
+    const csel = new Set(app.selComponents);
+    const wsel = new Set(app.selWires);
+    for (const c of app.currentCircuit.comps) {
+      if (csel.has(c.id)) comps.push({ id: c.id, x: c.x, y: c.y });
+    }
+    const circuitWires = app.currentCircuit.wires;
+    for (let idx = 0; idx < circuitWires.length; idx++) {
+      const wr = circuitWires[idx];
+      if (wsel.has(wr.id)) {
+        wires.push({ id: wr.id, idx, x1: wr.x1, y1: wr.y1, x2: wr.x2, y2: wr.y2 });
+      }
+    }
+    dragSnap = { comps, wires };
+    dragStartWorld = w;
+    dragMoved = false;
+    dragDx = 0;
+    dragDy = 0;
+    ghostMoves = null;
+    hiddenWireIdx = null;
+    ghostWires = null;
+    mode = 'dragSel';
+  }
+
+  function beginEditGesture(e: PointerEvent, w: Pt) {
+    reduceAfterClick = null;
+
+    const ep = wireEndpointHit(w.x, w.y);
+    if (ep) {
+      const idx = app.currentCircuit.wires.findIndex((x) => x.id === ep.wireId);
+      if (idx >= 0) {
+        dragWireState = ep;
+        dragWirePreview = [];
+        hiddenWireIdx = new Set([idx]);
+        mode = 'dragWire';
+        armLongPress(e);
+        return;
+      }
+    }
+
+    const comp = compHit(w.x, w.y);
+    if (comp) {
+      if (e.shiftKey) {
+        toggleCompSel(comp.id);
+        mode = 'none';
+        return;
+      }
+      if (!app.selComponents.includes(comp.id)) {
+        app.setSelection([comp.id], []);
+      } else {
+        reduceAfterClick = { kind: 'comp', id: comp.id };
+      }
+      beginDragSel(w);
+      armLongPress(e);
+      return;
+    }
+
+    const wire = wireHit(w.x, w.y);
+    if (wire) {
+      if (e.shiftKey) {
+        toggleWireSel(wire.id);
+        mode = 'none';
+        return;
+      }
+      if (!app.selWires.includes(wire.id)) {
+        app.setSelection([], [wire.id]);
+      } else {
+        reduceAfterClick = { kind: 'wire', id: wire.id };
+      }
+      beginDragSel(w);
+      armLongPress(e);
+      return;
+    }
+
+    marqueeBase = {
+      comps: e.shiftKey ? [...app.selComponents] : [],
+      wires: e.shiftKey ? [...app.selWires] : [],
+      shift: e.shiftKey,
+    };
+    marquee = { x1: w.x, y1: w.y, x2: w.x, y2: w.y };
+    mode = 'marquee';
+    armLongPress(e);
+  }
+
+  function commitChainClick(e: PointerEvent) {
+    if (!chainAnchor) return;
+    const p = snapPt(toWorld(e.clientX, e.clientY));
+    if (p.x === chainAnchor.x && p.y === chainAnchor.y) {
+      clearWiringState();
+      mode = 'none';
+      return;
+    }
+    const segs = segmentsBetween(chainAnchor, p);
+    if (segs.length > 0) app.addWires(segs, false);
+    chainAnchor = p;
+    previewFrom = p;
+    previewTo = p;
+    mode = 'chain';
+  }
+
   function onPointerDown(e: PointerEvent) {
-    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+    if (ctxMenu) {
+      const reopen = e.pointerType === 'mouse' && (e.button === 2 || (e.ctrlKey && e.button === 0));
+      ctxMenu = null;
+      if (!reopen) {
+        e.preventDefault();
+        return;
+      }
+    }
+
+    const isMouse = e.pointerType === 'mouse';
+    if (isMouse) {
+      if (e.button === 1) {
+        e.preventDefault();
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch {
+          /* ignore */
+        }
+        startPanFrom({ x: e.clientX, y: e.clientY });
+        return;
+      }
+      if (e.button === 2 || (e.ctrlKey && e.button === 0)) {
+        e.preventDefault();
+        onContextAt(e.clientX, e.clientY, e);
+        return;
+      }
+      if (e.button !== 0) return;
+    }
+
     e.preventDefault();
     try {
       canvas.setPointerCapture(e.pointerId);
@@ -122,35 +655,405 @@
       /* ignore */
     }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (!isMouse && pointers.size === 2) {
+      cancelActiveGesture();
+      const two = firstTwo();
+      if (two) beginPinch(two[0], two[1]);
+      return;
+    }
+    if (!isMouse && pointers.size > 2) return;
+
     moved = false;
     longFired = false;
+    pressClient = { x: e.clientX, y: e.clientY };
+    const tool = app.selectedTool;
 
-    if (pointers.size === 1) {
-      startPanFrom({ x: e.clientX, y: e.clientY });
-      if (e.pointerType === 'touch' || e.pointerType === 'pen') {
-        clearLongTimer();
-        longTimer = setTimeout(() => {
-          if (!moved && pointers.size === 1) {
-            longFired = true;
-            app.notify('Long-press actions (right-click in Logisim) arrive in Milestone 1');
-            if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-              navigator.vibrate(12);
-            }
-          }
-        }, 550);
+    // Wiring tool: continue a chain, or begin a drag/click.
+    if (tool === 'wiring') {
+      if (chainAnchor) {
+        commitChainClick(e);
+        return;
       }
-    } else if (pointers.size === 2) {
-      clearLongTimer();
+      const p = snapPt(toWorld(e.clientX, e.clientY));
+      wireDragStart = p;
+      previewFrom = p;
+      previewTo = p;
+      mode = 'wiring';
+      return;
+    }
+
+    // Placement tools.
+    const pl = TOOL_PLACEMENTS[tool];
+    if (pl) {
+      const w = toWorld(e.clientX, e.clientY);
+      if (isMouse) {
+        const p = snapPt(w);
+        app.placeComponent(tool, p.x, p.y);
+        mode = 'none';
+      } else {
+        tapMode = 'place';
+        tapWorld = w;
+        tapTool = tool;
+        startPanFrom({ x: e.clientX, y: e.clientY });
+        mode = 'tapOrPan';
+      }
+      return;
+    }
+
+    // Poke tool.
+    if (tool === 'poke') {
+      const w = toWorld(e.clientX, e.clientY);
+      if (isMouse) {
+        const hit = app.pokeAt(w.x, w.y);
+        if (hit) {
+          activePoke = { token: hit.token, compId: hit.compId };
+          mode = 'poke';
+        } else {
+          startPanFrom({ x: e.clientX, y: e.clientY });
+        }
+      } else {
+        tapMode = 'poke';
+        tapWorld = w;
+        tapTool = null;
+        startPanFrom({ x: e.clientX, y: e.clientY });
+        mode = 'tapOrPan';
+      }
+      return;
+    }
+
+    // Text tool is not part of Milestone 1.
+    if (tool === 'text') {
+      if (isMouse) {
+        app.notify('Text labels arrive in a later milestone');
+        startPanFrom({ x: e.clientX, y: e.clientY });
+      } else {
+        tapMode = 'text';
+        tapWorld = null;
+        tapTool = null;
+        startPanFrom({ x: e.clientX, y: e.clientY });
+        mode = 'tapOrPan';
+      }
+      return;
+    }
+
+    // Edit tool (default).
+    const w = toWorld(e.clientX, e.clientY);
+    beginEditGesture(e, w);
+  }
+
+  function onHover(e: PointerEvent) {
+    if (e.pointerType !== 'mouse') return;
+    const w = toWorld(e.clientX, e.clientY);
+    if (TOOL_PLACEMENTS[app.selectedTool]) {
+      const p = snapPt(w);
+      if (!hoverPt || hoverPt.x !== p.x || hoverPt.y !== p.y) hoverPt = p;
+    } else if (hoverPt) {
+      hoverPt = null;
+    }
+    if (app.selectedTool === 'wiring' && chainAnchor) {
+      const p = snapPt(w);
+      if (!previewTo || previewTo.x !== p.x || previewTo.y !== p.y) previewTo = p;
+    }
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    if (!pointers.has(e.pointerId)) {
+      onHover(e);
+      return;
+    }
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (mode === 'pinch') {
+      if (pointers.size < 2) return;
       const two = firstTwo();
       if (!two) return;
       const [a, b] = two;
-      mode = 'pinch';
-      moved = true;
-      pinchStartDist = Math.max(12, Math.hypot(a.x - b.x, a.y - b.y));
-      pinchStartMid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      pinchStartZoom = app.zoom;
-      pinchStartPan = { x: app.panX, y: app.panY };
+      const dist = Math.max(12, Math.hypot(a.x - b.x, a.y - b.y));
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      const nextZoom = clampZoom((pinchStartZoom * dist) / pinchStartDist);
+      const rect = canvas.getBoundingClientRect();
+      const oldScale = pinchStartZoom / 100;
+      const newScale = nextZoom / 100;
+      const worldX = (pinchStartMid.x - rect.left - pinchStartPan.x) / oldScale;
+      const worldY = (pinchStartMid.y - rect.top - pinchStartPan.y) / oldScale;
+      app.zoom = nextZoom;
+      app.panX = mid.x - rect.left - worldX * newScale;
+      app.panY = mid.y - rect.top - worldY * newScale;
+      return;
     }
+
+    if (mode === 'pan' || mode === 'tapOrPan') {
+      const dx = e.clientX - startClient.x;
+      const dy = e.clientY - startClient.y;
+      if (!moved && Math.hypot(dx, dy) > 5) {
+        moved = true;
+        clearLongTimer();
+      }
+      if (!moved || longFired) return;
+      app.panX = startPan.x + dx;
+      app.panY = startPan.y + dy;
+      return;
+    }
+
+    if (mode === 'dragSel' && dragSnap) {
+      if (!moved && Math.hypot(e.clientX - pressClient.x, e.clientY - pressClient.y) > 5) {
+        moved = true;
+        clearLongTimer();
+      }
+      if (!moved) return;
+      const w = toWorld(e.clientX, e.clientY);
+      const dx = Math.round((w.x - dragStartWorld.x) / 10) * 10;
+      const dy = Math.round((w.y - dragStartWorld.y) / 10) * 10;
+      if (dragMoved && dx === dragDx && dy === dragDy) return;
+      dragMoved = true;
+      dragDx = dx;
+      dragDy = dy;
+      if (dragSnap.comps.length > 0) {
+        const gm = new Map<string, { x: number; y: number }>();
+        for (const c of dragSnap.comps) gm.set(c.id, { x: c.x + dx, y: c.y + dy });
+        ghostMoves = gm;
+      } else {
+        ghostMoves = null;
+      }
+      if (dragSnap.wires.length > 0) {
+        const hs = new Set<number>();
+        const gw: Seg[] = [];
+        for (const wr of dragSnap.wires) {
+          hs.add(wr.idx);
+          gw.push({ x1: wr.x1 + dx, y1: wr.y1 + dy, x2: wr.x2 + dx, y2: wr.y2 + dy });
+        }
+        hiddenWireIdx = hs;
+        ghostWires = gw;
+      } else {
+        hiddenWireIdx = null;
+        ghostWires = null;
+      }
+      return;
+    }
+
+    if (mode === 'dragWire' && dragWireState) {
+      if (!moved && Math.hypot(e.clientX - pressClient.x, e.clientY - pressClient.y) > 4) {
+        moved = true;
+        clearLongTimer();
+      }
+      if (!moved) return;
+      const w = app.currentCircuit.wires.find((x) => x.id === dragWireState!.wireId);
+      if (!w) return;
+      const p = snapPt(toWorld(e.clientX, e.clientY));
+      dragWirePreview = movedWireSegments(w, dragWireState.end, p.x, p.y);
+      return;
+    }
+
+    if (mode === 'marquee') {
+      if (!moved && Math.hypot(e.clientX - pressClient.x, e.clientY - pressClient.y) > 4) {
+        moved = true;
+        clearLongTimer();
+      }
+      if (!moved) return;
+      const w = toWorld(e.clientX, e.clientY);
+      if (marquee) marquee = { x1: marquee.x1, y1: marquee.y1, x2: w.x, y2: w.y };
+      return;
+    }
+
+    if (mode === 'wiring') {
+      const p = snapPt(toWorld(e.clientX, e.clientY));
+      previewTo = p;
+      return;
+    }
+
+    if (mode === 'chain') {
+      const p = snapPt(toWorld(e.clientX, e.clientY));
+      previewTo = p;
+      return;
+    }
+  }
+
+  function finishDragSel(cancelled: boolean) {
+    const didMove = dragMoved;
+    const dx = dragDx;
+    const dy = dragDy;
+    const reduce = reduceAfterClick;
+    reduceAfterClick = null;
+    clearDragVisuals();
+    mode = 'none';
+    if (cancelled) return;
+    if (didMove) {
+      if (dx !== 0 || dy !== 0) app.moveSelection(dx, dy);
+    } else if (reduce) {
+      reduceSelectionTo(reduce);
+    }
+  }
+
+  function finishDragWire(cancelled: boolean, e: PointerEvent) {
+    const st = dragWireState;
+    dragWireState = null;
+    dragWirePreview = null;
+    hiddenWireIdx = null;
+    mode = 'none';
+    if (!st || cancelled) return;
+    const w = app.currentCircuit.wires.find((x) => x.id === st.wireId);
+    if (!w) return;
+    const p = snapPt(toWorld(e.clientX, e.clientY));
+    const ox = st.end === 'start' ? w.x1 : w.x2;
+    const oy = st.end === 'start' ? w.y1 : w.y2;
+    if (p.x === ox && p.y === oy) return;
+    app.moveWireEndpoint(st.wireId, st.end, p.x, p.y);
+  }
+
+  function finishMarquee(cancelled: boolean) {
+    const m = marquee;
+    const base = marqueeBase;
+    const didMove = moved;
+    marquee = null;
+    marqueeBase = null;
+    mode = 'none';
+    if (cancelled) return;
+    if (!m || !didMove) {
+      if (base && !base.shift) app.clearSelection();
+      return;
+    }
+    const rect = {
+      x: Math.min(m.x1, m.x2),
+      y: Math.min(m.y1, m.y2),
+      w: Math.abs(m.x2 - m.x1),
+      h: Math.abs(m.y2 - m.y1),
+    };
+    const comps = new Set(base?.comps ?? []);
+    const wires = new Set(base?.wires ?? []);
+    if (rect.w > 0.5 && rect.h > 0.5) {
+      for (const c of app.currentCircuit.comps) {
+        if (comps.has(c.id)) continue;
+        const b = componentBounds(c, app.simMemory);
+        if (b && boundsIntersect(b, rect)) comps.add(c.id);
+      }
+      for (const w of app.currentCircuit.wires) {
+        if (wires.has(w.id)) continue;
+        if (boundsIntersect(boundsExpand(wireBounds(w), 0.5), rect)) wires.add(w.id);
+      }
+    }
+    app.setSelection([...comps], [...wires]);
+  }
+
+  function finishWiring(cancelled: boolean) {
+    if (cancelled) {
+      clearWiringState();
+      mode = 'none';
+      return;
+    }
+    const start = wireDragStart;
+    const end = previewTo ? snapPt(previewTo) : null;
+    wireDragStart = null;
+    if (!start) {
+      clearWiringState();
+      mode = 'none';
+      return;
+    }
+    if (end && (end.x !== start.x || end.y !== start.y)) {
+      const segs = segmentsBetween(start, end);
+      if (segs.length > 0) app.addWires(segs, false);
+      clearWiringState();
+      mode = 'none';
+    } else {
+      chainAnchor = start;
+      previewFrom = start;
+      previewTo = start;
+      mode = 'chain';
+    }
+  }
+
+  function executeTap() {
+    const kind = tapMode;
+    const w = tapWorld;
+    const tool = tapTool;
+    tapMode = null;
+    tapWorld = null;
+    tapTool = null;
+    if (kind === 'poke' && w) {
+      const hit = app.pokeAt(w.x, w.y);
+      if (hit) app.releasePokeAt(hit, w.x, w.y);
+    } else if (kind === 'place' && w && tool) {
+      const p = snapPt(w);
+      app.placeComponent(tool, p.x, p.y);
+    } else if (kind === 'text') {
+      app.notify('Text labels arrive in a later milestone');
+    }
+  }
+
+  function endPointer(e: PointerEvent) {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.delete(e.pointerId);
+    try {
+      canvas.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    const cancelled = e.type === 'pointercancel';
+
+    if (mode === 'pinch') {
+      if (pointers.size === 1) {
+        const p = pointers.values().next().value as Pt | undefined;
+        if (p) {
+          startPanFrom(p);
+          moved = true;
+        }
+        app.persist();
+      } else if (pointers.size === 0) {
+        mode = 'none';
+        app.persist();
+      }
+      return;
+    }
+    if (pointers.size > 0) return;
+    clearLongTimer();
+
+    switch (mode) {
+      case 'pan':
+        app.persist();
+        mode = 'none';
+        break;
+      case 'tapOrPan': {
+        if (!cancelled && !moved && !longFired) executeTap();
+        else app.persist();
+        mode = 'none';
+        break;
+      }
+      case 'poke': {
+        const p = activePoke;
+        activePoke = null;
+        if (p) {
+          if (cancelled) app.cancelPokePress(p);
+          else {
+            const w = toWorld(e.clientX, e.clientY);
+            app.releasePokeAt(p, w.x, w.y);
+          }
+        }
+        mode = 'none';
+        break;
+      }
+      case 'dragSel':
+        finishDragSel(cancelled);
+        break;
+      case 'dragWire':
+        finishDragWire(cancelled, e);
+        break;
+      case 'marquee':
+        finishMarquee(cancelled);
+        break;
+      case 'wiring':
+        finishWiring(cancelled);
+        break;
+      case 'chain':
+        // Waiting for the next chain click; pointer release keeps the chain.
+        break;
+      default:
+        mode = 'none';
+        break;
+    }
+  }
+
+  function onPointerLeave() {
+    if (pointers.size === 0) hoverPt = null;
   }
 
   function zoomAt(clientX: number, clientY: number, nextZoom: number) {
@@ -166,62 +1069,6 @@
     app.panY = cy - worldY * newScale;
   }
 
-  function onPointerMove(e: PointerEvent) {
-    if (!pointers.has(e.pointerId)) return;
-    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (mode === 'pan' && pointers.size === 1) {
-      const dx = e.clientX - startClient.x;
-      const dy = e.clientY - startClient.y;
-      if (!moved && Math.hypot(dx, dy) > 5) {
-        moved = true;
-        clearLongTimer();
-      }
-      if (!moved || longFired) return;
-      app.panX = startPan.x + dx;
-      app.panY = startPan.y + dy;
-      return;
-    }
-
-    if (mode === 'pinch' && pointers.size >= 2) {
-      const two = firstTwo();
-      if (!two) return;
-      const [a, b] = two;
-      const dist = Math.max(12, Math.hypot(a.x - b.x, a.y - b.y));
-      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      const nextZoom = clampZoom((pinchStartZoom * dist) / pinchStartDist);
-      const rect = canvas.getBoundingClientRect();
-      const oldScale = pinchStartZoom / 100;
-      const newScale = nextZoom / 100;
-      const worldX = (pinchStartMid.x - rect.left - pinchStartPan.x) / oldScale;
-      const worldY = (pinchStartMid.y - rect.top - pinchStartPan.y) / oldScale;
-      app.zoom = nextZoom;
-      app.panX = mid.x - rect.left - worldX * newScale;
-      app.panY = mid.y - rect.top - worldY * newScale;
-    }
-  }
-
-  function endPointer(e: PointerEvent) {
-    if (!pointers.has(e.pointerId)) return;
-    pointers.delete(e.pointerId);
-    try {
-      canvas.releasePointerCapture(e.pointerId);
-    } catch {
-      /* ignore */
-    }
-    if (pointers.size === 0) {
-      clearLongTimer();
-      mode = 'none';
-      app.persist();
-    } else if (pointers.size === 1) {
-      const p = pointers.values().next().value as Pt | undefined;
-      if (p) {
-        startPanFrom({ x: p.x, y: p.y });
-        moved = true;
-      }
-    }
-  }
-
   function onWheel(e: WheelEvent) {
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) {
@@ -235,25 +1082,133 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Context menu
+  // ---------------------------------------------------------------------------
+
+  function buildContextItems(): CtxItem[] {
+    const items: CtxItem[] = [];
+    const hasSel = app.hasSelection;
+    items.push({ label: 'Cut', disabled: !hasSel, run: () => app.cutSelection() });
+    items.push({
+      label: 'Copy',
+      disabled: !hasSel,
+      run: () => {
+        app.copySelection();
+      },
+    });
+    items.push({ label: 'Paste', disabled: !app.canPaste, run: () => app.pasteClipboard() });
+    items.push({ label: 'Delete', disabled: !hasSel, run: () => app.deleteSelection() });
+    items.push({ label: 'Duplicate', disabled: !hasSel, run: () => app.duplicateSelection() });
+    items.push({ sep: true });
+    if (app.selComponents.length > 0) {
+      items.push({ label: 'Raise Selection', run: () => app.reorderSelection('up') });
+      items.push({ label: 'Lower Selection', run: () => app.reorderSelection('down') });
+      items.push({ label: 'Raise To Top', run: () => app.reorderSelection('top') });
+      items.push({ label: 'Lower To Bottom', run: () => app.reorderSelection('bottom') });
+    } else if (app.selWires.length > 0) {
+      items.push({ label: 'Add Vertex', disabled: !app.canAddVertex, run: () => app.primaryAddVertex() });
+      items.push({ label: 'Remove Vertex', disabled: !app.canRemoveVertex, run: () => app.primaryRemoveVertex() });
+    } else {
+      const empty = app.currentCircuit.comps.length === 0 && app.currentCircuit.wires.length === 0;
+      items.push({ label: 'Select All', disabled: empty, run: () => app.selectAll() });
+    }
+    return items;
+  }
+
+  function openContextAt(clientX: number, clientY: number) {
+    const items = buildContextItems();
+    const rect = host.getBoundingClientRect();
+    const relX = clientX - rect.left;
+    const relY = clientY - rect.top;
+    const menuW = 184;
+    const menuH = items.length * 23 + 8;
+    const left = Math.max(0, Math.min(relX, Math.max(0, cssW - menuW)));
+    const top = Math.max(0, Math.min(relY, Math.max(0, cssH - menuH)));
+    ctxMenu = { left, top, items };
+  }
+
+  let openedByEvent: Event | null = null;
+
+  function onContextAt(clientX: number, clientY: number, origin?: Event) {
+    if (mode === 'dragSel' || mode === 'marquee' || mode === 'dragWire' || mode === 'wiring') {
+      cancelActiveGesture();
+    }
+    if (mode === 'chain' || chainAnchor) {
+      clearWiringState();
+      mode = 'none';
+    }
+    const w = toWorld(clientX, clientY);
+    const comp = compHit(w.x, w.y);
+    if (comp) {
+      if (!app.selComponents.includes(comp.id)) app.setSelection([comp.id], []);
+      else if (app.selWires.length > 0) app.setSelection([...app.selComponents], []);
+    } else {
+      const wire = wireHit(w.x, w.y);
+      if (wire) {
+        if (!app.selWires.includes(wire.id)) app.setSelection([], [wire.id]);
+        else if (app.selComponents.length > 0) app.setSelection([], [...app.selWires]);
+      }
+    }
+    openContextAt(clientX, clientY);
+    openedByEvent = origin ?? null;
+  }
+
+  function runCtxItem(it: CtxItem) {
+    if (it.disabled || !it.run) return;
+    const fn = it.run;
+    ctxMenu = null;
+    fn();
+  }
+
+  function onWindowPointerDown(e: PointerEvent) {
+    if (!ctxMenu) return;
+    if (e === openedByEvent) return;
+    const t = e.target as Node | null;
+    if (menuEl && t && menuEl.contains(t)) return;
+    ctxMenu = null;
+  }
+
+  function onWindowKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      if (ctxMenu) {
+        ctxMenu = null;
+        return;
+      }
+      if (mode !== 'none' && mode !== 'chain' && mode !== 'pan') {
+        cancelActiveGesture();
+        return;
+      }
+      if (mode === 'chain' || chainAnchor) {
+        clearWiringState();
+        mode = 'none';
+      }
+    }
+  }
+
   onMount(() => {
     resize();
     const ro = new ResizeObserver(() => resize());
     ro.observe(host);
     let dprMq: MediaQueryList | undefined;
-    const watchDpr = () => {
-      dprMq = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
-      dprMq.addEventListener('change', onDprChange, { once: true });
-    };
     const onDprChange = () => {
       resize();
       watchDpr();
     };
+    const watchDpr = () => {
+      dprMq = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      dprMq.addEventListener('change', onDprChange, { once: true });
+    };
     watchDpr();
     window.addEventListener('resize', resize);
+    window.addEventListener('pointerdown', onWindowPointerDown);
+    window.addEventListener('keydown', onWindowKeyDown);
     return () => {
       ro.disconnect();
       window.removeEventListener('resize', resize);
       if (dprMq) dprMq.removeEventListener('change', onDprChange);
+      window.removeEventListener('pointerdown', onWindowPointerDown);
+      window.removeEventListener('keydown', onWindowKeyDown);
       if (raf) cancelAnimationFrame(raf);
       clearLongTimer();
     };
@@ -265,13 +1220,41 @@
     bind:this={canvas}
     class="sheet"
     aria-label="Circuit canvas"
+    style:cursor={cursor}
     onpointerdown={onPointerDown}
     onpointermove={onPointerMove}
     onpointerup={endPointer}
     onpointercancel={endPointer}
+    onpointerleave={onPointerLeave}
     onwheel={onWheel}
     oncontextmenu={(e) => e.preventDefault()}
   ></canvas>
+
+  {#if ctxMenu}
+    <div
+      class="ctx-menu"
+      role="menu"
+      bind:this={menuEl}
+      style:left={`${ctxMenu.left}px`}
+      style:top={`${ctxMenu.top}px`}
+    >
+      {#each ctxMenu.items as it, i (i)}
+        {#if it.sep}
+          <div class="ctx-sep" role="separator"></div>
+        {:else}
+          <button
+            type="button"
+            role="menuitem"
+            class="ctx-item"
+            disabled={it.disabled}
+            onclick={() => runCtxItem(it)}
+          >
+            {it.label}
+          </button>
+        {/if}
+      {/each}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -291,5 +1274,46 @@
     touch-action: none;
     -webkit-user-select: none;
     user-select: none;
+  }
+
+  .ctx-menu {
+    position: absolute;
+    z-index: 60;
+    min-width: 176px;
+    padding: 2px 0;
+    background: #f0f0f0;
+    border: 1px solid #828790;
+    box-shadow: 2px 3px 8px rgba(0, 0, 0, 0.28);
+    font-family: Tahoma, 'Segoe UI', Verdana, sans-serif;
+    font-size: 11px;
+  }
+
+  .ctx-item {
+    display: block;
+    width: 100%;
+    height: 23px;
+    padding: 0 22px 0 18px;
+    border: 0;
+    background: transparent;
+    font-family: inherit;
+    font-size: inherit;
+    color: #000000;
+    text-align: left;
+    white-space: nowrap;
+    cursor: default;
+  }
+
+  .ctx-item:hover:not(:disabled) {
+    background: #91c9f7;
+  }
+
+  .ctx-item:disabled {
+    color: #9a9a9a;
+  }
+
+  .ctx-sep {
+    height: 1px;
+    margin: 2px 4px 2px 18px;
+    background: #b8b8b8;
   }
 </style>

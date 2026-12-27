@@ -1,45 +1,109 @@
-// Central dispatcher for menu actions.
-// In Milestone 0 most project/file operations explain what is coming next;
-// view, zoom, grid, menu toggles and the About/Preferences dialogs already work.
+// Central dispatcher for menu actions (Milestone 1).
 
 import type { AppState } from './state.svelte';
+import { pickCircFile } from './sim/fileOps';
+
+function projectStats(app: AppState): string {
+  const cur = app.currentCircuit;
+  let comps = 0;
+  let wires = 0;
+  for (const c of app.project.circuits) {
+    comps += c.comps.length;
+    wires += c.wires.length;
+  }
+  const n = app.project.circuits.length;
+  const head = `${app.currentCircuitName}: ${cur.comps.length} component${cur.comps.length === 1 ? '' : 's'}, ${cur.wires.length} wire${cur.wires.length === 1 ? '' : 's'}`;
+  if (n === 1) return head;
+  return `${head} — project: ${n} circuits, ${comps} components, ${wires} wires`;
+}
 
 export function runAction(app: AppState, action: string): void {
   if (action.startsWith('sim.freq:')) {
     const value = Number(action.slice('sim.freq:'.length));
     if (Number.isFinite(value)) {
-      app.tickFrequency = value;
+      app.setTickFrequency(value);
       app.notify(`Tick frequency set to ${formatHz(value)}`);
     }
+    return;
+  }
+  if (action.startsWith('file.openRecent:')) {
+    const name = decodeURIComponent(action.slice('file.openRecent:'.length));
+    app.openRecent(name);
     return;
   }
 
   switch (action) {
     // ----- File -----
     case 'file.new':
-      app.notify('New projects arrive in Milestone 1 (.circ files and editing)');
+      app.newProject();
       break;
     case 'file.open':
-      app.notify('Opening .circ files arrives in Milestone 1');
+      pickCircFile(app);
       break;
     case 'file.close':
-      app.notify('Closing projects arrives in Milestone 1');
+      app.closeProject();
       break;
     case 'file.save':
+      app.saveProject();
+      break;
     case 'file.saveAs':
-      app.notify('Saving .circ files arrives in Milestone 1');
+      app.openDialog('saveAs');
       break;
     case 'file.exportImage':
-      app.notify('PNG export arrives with the full Logisim feature set');
+      app.notify('PNG export arrives before v1.0');
       break;
     case 'file.print':
-      app.notify('Printing arrives with the full Logisim feature set');
+      app.notify('Printing arrives before v1.0');
       break;
     case 'file.preferences':
       app.openDialog('preferences');
       break;
     case 'file.exit':
       app.notify('MahdiLogisim runs in your browser — just close this tab to exit');
+      break;
+
+    // ----- Edit -----
+    case 'edit.undo':
+      app.undo();
+      break;
+    case 'edit.redo':
+      app.redo();
+      break;
+    case 'edit.cut':
+      app.cutSelection();
+      break;
+    case 'edit.copy':
+      if (app.copySelection()) app.notify('Copied to clipboard');
+      break;
+    case 'edit.paste':
+      app.pasteClipboard();
+      break;
+    case 'edit.delete':
+      app.deleteSelection();
+      break;
+    case 'edit.duplicate':
+      app.duplicateSelection();
+      break;
+    case 'edit.selectAll':
+      app.selectAll();
+      break;
+    case 'edit.raise':
+      app.reorderSelection('up');
+      break;
+    case 'edit.lower':
+      app.reorderSelection('down');
+      break;
+    case 'edit.raiseTop':
+      app.reorderSelection('top');
+      break;
+    case 'edit.lowerBottom':
+      app.reorderSelection('bottom');
+      break;
+    case 'edit.addVertex':
+      app.primaryAddVertex();
+      break;
+    case 'edit.removeVertex':
+      app.primaryRemoveVertex();
       break;
 
     // ----- Project -----
@@ -61,7 +125,6 @@ export function runAction(app: AppState, action: string): void {
     case 'project.viewSimulation':
       app.explorerView = 'simulation';
       app.mobileDrawerTab = 'explorer';
-      app.notify('Simulation hierarchy — the simulator engine arrives in Milestone 1');
       break;
     case 'project.editLayout':
       app.editorView = 'layout';
@@ -74,7 +137,7 @@ export function runAction(app: AppState, action: string): void {
       app.notify('Analyze Circuit arrives in Milestone 3');
       break;
     case 'project.stats':
-      app.notify('Circuit statistics arrive with real circuits in Milestone 1');
+      app.notify(projectStats(app));
       break;
     case 'project.options':
       app.openDialog('preferences');
@@ -82,22 +145,22 @@ export function runAction(app: AppState, action: string): void {
 
     // ----- Simulate -----
     case 'sim.toggleRun':
-      app.simEnabled = !app.simEnabled;
-      if (!app.simEnabled) app.ticksEnabled = false;
+      app.setSimEnabled(!app.simEnabled);
       app.notify(app.simEnabled ? 'Simulation enabled' : 'Simulation paused');
       break;
     case 'sim.reset':
-      app.notify('Simulation reset — add components in Milestone 1');
+      app.resetSimulation();
+      app.notify('Simulation reset');
       break;
     case 'sim.step':
-      app.notify('Step Simulation needs a circuit — build one in Milestone 1');
+      if (app.simEnabled) app.notify('Pause simulation to step through propagation');
+      else app.stepSimulation();
       break;
     case 'sim.tickOnce':
-      app.notify('Tick Once needs a circuit with a clock — build one in Milestone 1');
+      app.tickOnce();
       break;
     case 'sim.toggleTicks':
-      app.ticksEnabled = !app.ticksEnabled;
-      if (app.ticksEnabled) app.simEnabled = true;
+      app.setTicksEnabled(!app.ticksEnabled);
       app.notify(app.ticksEnabled ? 'Ticks enabled' : 'Ticks paused');
       break;
     case 'sim.logging':

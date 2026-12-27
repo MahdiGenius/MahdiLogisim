@@ -102,7 +102,8 @@
         </section>
       {/each}
       <p class="m-menu-note">
-        Same menus, same order as Logisim 2.7.2. Features that need the simulator say so when tapped.
+        Same menus, same order as Logisim 2.7.2. Items planned for later milestones show a short
+        note when tapped.
       </p>
     </div>
   </div>
