@@ -4,7 +4,7 @@
 
 [![Live app](https://img.shields.io/badge/live-mahdilogisim.pages.dev-0078d7)](https://mahdilogisim.pages.dev)
 [![License: GPL v2](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
-[![Status: Milestone 3](https://img.shields.io/badge/status-Milestone%203-orange)](#roadmap)
+[![Status: v1.0](https://img.shields.io/badge/status-v1.0.0-blue)](#roadmap)
 
 A browser-based (PWA) rebuild of **Logisim 2.7.2** for first-stage Computer Techniques
 Engineering students at **Al-Safwa University** — and anyone who wants the familiar
@@ -23,10 +23,10 @@ classic Logisim look and workflow without installing Java.
 
 </div>
 
-## Status — Milestone 3
+## Status — v1.0
 
-Milestone 3 adds **subcircuits, the appearance editor, complete `.circ` round-tripping
-and circuit analysis** on top of the Milestone 2 core:
+**MahdiLogisim v1.0 is complete** — the full Logisim 2.7.2 feature set (Milestones 1–3)
+plus the Milestone 4 touch/offline launch polish:
 
 - **Circuit editing** — place and wire components on the dotted sheet, select and
   multi-select (Shift-click, marquee), drag-move, copy/cut/paste/duplicate/delete,
@@ -66,6 +66,12 @@ and circuit analysis** on top of the Milestone 2 core:
     `.circ` files.
   - *Analyze Circuit:* Simulate > Analyze Circuit… computes the truth table over the
     circuit's input/output pins (up to 12 input bits) with sum-of-products expressions.
+  - *Touch & launch (M4):* a magnifier loupe follows your finger while dragging, larger
+    touch hit targets, and a soft-keyboard path for typing into poke targets (Keyboard,
+    Register/Counter hex editing, RAM/ROM cells) on Android/iPhone. File > Export Image
+    (PNG) and File > Print render the sheet; Simulate > Logging records labeled signals
+    to CSV; Help contains the User's Guide and a first-circuit tutorial. The PWA precache
+    (app shell, icons, manifest) is verified service-worker-active for offline use.
 - **Simulation engine** — bit-bundle nets with junction merging, width checks, tri-state
   and error propagation, fixed-point settling with oscillation detection, persistent
   component state, Poke press/release, live wire and port coloring, Probe/LED readouts,
@@ -84,13 +90,13 @@ and circuit analysis** on top of the Milestone 2 core:
   Logisim 2.7.2 for the supported components, with a warning when unsupported parts are
   skipped.
 - **Desktop and mobile shell** — Logisim 2.7.2 layout, original icons, menus, About
-  0.4.0 / Preferences / Save As dialogs, mobile menu sheet and Explorer/Attributes
+  1.0.0 / Preferences / Save As dialogs, mobile menu sheet and Explorer/Attributes
   drawer, and the offline PWA foundation.
 
-> Final touch polish (loupe, etc.), device testing and the v1.0 launch are scheduled
-> for **Milestone 4** (see the roadmap below).
+> External JAR libraries are not supported (bundled libraries only) — see the roadmap
+> and known limitations below.
 
-### Using Milestone 3
+### Using v1.0
 
 - **Tools:** Poke (press/click pins, buttons and clocks), Edit (select, move, wire
   endpoints, marquee), Wiring (click-click chain or drag between points), and placement
@@ -144,7 +150,7 @@ including `buildMuxCustom.circ` with its custom subcircuit appearance and the
 | **M1 — Core simulator & editing** | Circuit model, bit bundles, wires and junctions, gates, pins, LED, clock, constants, Poke/Edit/Wiring/Text tools, selection/move/delete, copy/paste, undo/redo, local save + partial `.circ` import/export. | ✅ Done |
 | **M2 — Full libraries** | All remaining Logisim 2.7.2 bundled libraries — Wiring extras, Controlled Buffer/Inverter, Plexers, Arithmetic, Memory (flip-flops, registers, counters, shift registers, RAM/ROM), Input/Output — with full attribute editing and `.circ` support. | ✅ Done |
 | **M3 — Subcircuits & full `.circ`** | Subcircuits (nested simulation), appearance editor, project/circuit operations, complete `.circ` round-trip with real Logisim files, Analyze Circuit. | ✅ Done |
-| **M4 — Touch polish & launch** | Final touch polish (loupe, device testing), offline PWA polish, README, **v1.0**. | Planned |
+| **M4 — Touch polish & launch** | Touch loupe, larger hit targets, soft-keyboard poke input, PNG export/print, signal logging, in-app guide, offline PWA verification, **v1.0**. | ✅ Done |
 
 Known limitations by design: external JAR libraries are not supported (bundled libraries
 only), and there is no account system or cloud sync — students export their own backups.

@@ -11,6 +11,8 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['favicon.ico', 'img/*.png', 'icons/*.gif'],
       manifest: {
+        id: '/',
+        lang: 'en',
         name: 'MahdiLogisim',
         short_name: 'MahdiLogisim',
         description:

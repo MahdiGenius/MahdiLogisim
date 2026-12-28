@@ -1,7 +1,7 @@
 // Central dispatcher for menu actions (Milestone 1).
 
 import type { AppState } from './state.svelte';
-import { pickCircFile } from './sim/fileOps';
+import { exportImage, pickCircFile, printCircuit } from './sim/fileOps';
 
 function projectStats(app: AppState): string {
   const cur = app.currentCircuit;
@@ -50,10 +50,10 @@ export function runAction(app: AppState, action: string): void {
       app.openDialog('saveAs');
       break;
     case 'file.exportImage':
-      app.notify('PNG export arrives before v1.0');
+      exportImage(app);
       break;
     case 'file.print':
-      app.notify('Printing arrives before v1.0');
+      printCircuit(app);
       break;
     case 'file.preferences':
       app.openDialog('preferences');
@@ -178,7 +178,7 @@ export function runAction(app: AppState, action: string): void {
       app.notify(app.ticksEnabled ? 'Ticks enabled' : 'Ticks paused');
       break;
     case 'sim.logging':
-      app.notify('Signal logging arrives in Milestone 2');
+      app.openDialog('logging');
       break;
 
     // ----- Window -----
@@ -188,13 +188,9 @@ export function runAction(app: AppState, action: string): void {
 
     // ----- Help -----
     case 'help.tutorial':
-      app.notify('The interactive tutorial arrives before v1.0');
-      break;
     case 'help.guide':
-      app.notify("The User's Guide arrives before v1.0");
-      break;
     case 'help.library':
-      app.notify('The Library Reference arrives before v1.0');
+      app.openDialog('help');
       break;
     case 'help.about':
       app.openDialog('about');

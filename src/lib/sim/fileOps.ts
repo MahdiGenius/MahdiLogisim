@@ -1,19 +1,104 @@
-// Browser file I/O helpers for .circ projects (download / file picker).
+// Browser file I/O helpers for .circ projects (download / file picker),
+// plus PNG image export and printing of the current circuit.
 
 import type { AppState } from '../state.svelte';
+import { buildTopology } from './engine';
+import { componentBounds, paintCircuit, type PaintEnv } from './paint';
+import { Value } from './value';
+import { boundsUnion, wireBounds, type Bounds } from './model';
 
-/** Trigger a browser download of `xml` as `<name>.circ`. */
-export function downloadCirc(name: string, xml: string): void {
-  const blob = new Blob([xml], { type: 'application/xml;charset=utf-8' });
+/** Trigger a browser download of a blob under `filename`. */
+export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${name || 'circuit'}.circ`;
+  a.download = filename;
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/** Trigger a browser download of `xml` as `<name>.circ`. */
+export function downloadCirc(name: string, xml: string): void {
+  downloadBlob(new Blob([xml], { type: 'application/xml;charset=utf-8' }), `${name || 'circuit'}.circ`);
+}
+
+/** Render the current circuit to an offscreen canvas sized to its content. */
+function renderCircuitCanvas(app: AppState): HTMLCanvasElement | null {
+  const circuit = app.currentCircuit;
+  const res = app.simResult;
+  const topo = res?.topo ?? buildTopology(circuit);
+  let bds: Bounds | null = null;
+  for (const comp of circuit.comps) {
+    const b = componentBounds(comp, app.simMemory);
+    if (b) bds = boundsUnion(bds, b);
+  }
+  for (const w of circuit.wires) bds = boundsUnion(bds, wireBounds(w));
+  if (!bds) bds = { x: -50, y: -50, w: 100, h: 100 };
+  const pad = 30;
+  const scale = 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.ceil((bds.w + pad * 2) * scale));
+  canvas.height = Math.max(1, Math.ceil((bds.h + pad * 2) * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(scale, 0, 0, scale, (pad - bds.x) * scale, (pad - bds.y) * scale);
+  const env: PaintEnv = {
+    topo,
+    values: res?.values ?? topo.nets.map(() => Value.NIL),
+    memory: app.simMemory,
+    showState: app.simEnabled,
+  };
+  paintCircuit(ctx, circuit, env);
+  return canvas;
+}
+
+/** File > Export Image... — download the circuit as a PNG. */
+export function exportImage(app: AppState): void {
+  const canvas = renderCircuitCanvas(app);
+  if (!canvas) {
+    app.notify('Nothing to export');
+    return;
+  }
+  canvas.toBlob((blob) => {
+    if (!blob) {
+      app.notify('Image export failed');
+      return;
+    }
+    downloadBlob(blob, `${app.projectName || 'circuit'}.png`);
+  }, 'image/png');
+}
+
+/** File > Print... — print the rendered circuit image. */
+export function printCircuit(app: AppState): void {
+  const canvas = renderCircuitCanvas(app);
+  if (!canvas) {
+    app.notify('Nothing to print');
+    return;
+  }
+  const url = canvas.toDataURL('image/png');
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  iframe.title = 'Print';
+  iframe.srcdoc =
+    `<!doctype html><html><head><title>${app.projectName || 'Circuit'} — MahdiLogisim</title>` +
+    `<style>@page{size:landscape;margin:10mm}body{margin:0}img{width:100%;height:auto}</style></head>` +
+    `<body><img src="${url}" alt="circuit"></body></html>`;
+  document.body.appendChild(iframe);
+  iframe.onload = () => {
+    const win = iframe.contentWindow;
+    if (!win) return;
+    win.focus();
+    win.print();
+    setTimeout(() => iframe.remove(), 30000);
+  };
 }
 
 /** Open the browser file picker and load the chosen .circ file into the app. */

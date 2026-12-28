@@ -55,7 +55,7 @@ import {
 } from './sim/engine';
 import { formatMemContents, memGet, memSet, parseMemContents } from './sim/mem';
 import { parseCirc, serializeCirc, validateProject } from './sim/circ';
-import { downloadCirc } from './sim/fileOps';
+import { downloadBlob, downloadCirc } from './sim/fileOps';
 import {
   loadAutosave,
   loadRecentList,
@@ -67,7 +67,7 @@ import {
 export type { ToolId };
 export type ExplorerView = 'toolbox' | 'simulation';
 export type EditorView = 'layout' | 'appearance';
-export type DialogId = 'about' | 'preferences' | 'saveAs' | 'analyze' | null;
+export type DialogId = 'about' | 'preferences' | 'saveAs' | 'analyze' | 'logging' | 'help' | null;
 
 export type TreeSelection =
   | { kind: 'project' }
@@ -151,6 +151,11 @@ export class AppState {
   pokeFocusId = $state<string | null>(null);
   /** Circuit name pending placement as a subcircuit instance (Edit tool click). */
   pendingSubcircuit = $state<string | null>(null);
+
+  // ----- Signal logging (Simulate > Logging) -----
+  loggingOn = $state(false);
+  logSelected = $state.raw<string[]>([]);
+  logRows = $state.raw<{ tick: number; vals: Record<string, string> }[]>([]);
   simMemory = $state.raw<SimMemory>(newMemory());
   simResult = $state.raw<SimState | null>(null);
   private memoryByCircuit = new Map<string, SimMemory>();
@@ -350,6 +355,66 @@ export class AppState {
         iterations: 0,
       };
     }
+    if (this.simEnabled) this.captureLogRow();
+  }
+
+  /** Append a logging row for the selected components (deduplicated). */
+  captureLogRow(): void {
+    if (!this.loggingOn || this.logSelected.length === 0) return;
+    const res = this.simResult;
+    if (!res) return;
+    const vals: Record<string, string> = {};
+    for (const id of this.logSelected) {
+      const comp = this.currentCircuit.comps.find((c) => c.id === id);
+      if (!comp) continue;
+      const ct = res.topo.compById.get(id);
+      const drv = ct ? (res.drive[ct.compIndex]?.[0] ?? null) : null;
+      vals[id] = drv ? drv.toDisplayString() : (this.simDisplayFor(comp) ?? '');
+    }
+    const tick = this.simMemory.ticks ?? 0;
+    const last = this.logRows[this.logRows.length - 1];
+    if (last && last.tick === tick && JSON.stringify(last.vals) === JSON.stringify(vals)) return;
+    this.logRows = [...this.logRows.slice(-9999), { tick, vals }];
+  }
+
+  toggleLogging(on: boolean): void {
+    this.loggingOn = on;
+    if (on) {
+      this.logRows = [];
+      this.captureLogRow();
+    }
+  }
+
+  setLogSelected(ids: string[]): void {
+    this.logSelected = ids;
+    if (this.loggingOn) this.captureLogRow();
+  }
+
+  clearLog(): void {
+    this.logRows = [];
+  }
+
+  downloadLogCsv(): void {
+    const ids = this.logSelected.filter((id) =>
+      this.currentCircuit.comps.some((c) => c.id === id),
+    );
+    if (ids.length === 0 || this.logRows.length === 0) {
+      this.notify('No log data to download');
+      return;
+    }
+    const labelOf = (id: string): string => {
+      const c = this.currentCircuit.comps.find((x) => x.id === id);
+      if (!c) return id;
+      const l = attrStr(c.attrs, 'label', '').trim();
+      return l || c.name;
+    };
+    const esc = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+    const lines: string[] = [];
+    lines.push(['Tick', ...ids.map(labelOf)].map(esc).join(','));
+    for (const row of this.logRows) {
+      lines.push([String(row.tick), ...ids.map((id) => row.vals[id] ?? '')].map(esc).join(','));
+    }
+    downloadBlob(new Blob([lines.join('\n') + '\n'], { type: 'text/csv;charset=utf-8' }), 'mahdilogisim-log.csv');
   }
 
   private stopTicker(): void {

@@ -327,6 +327,101 @@
     mode = 'appearCreate';
   }
 
+  function updateLoupe(e: PointerEvent) {
+    if (e.pointerType !== 'touch' || pointers.size !== 1) {
+      if (loupe) loupe = null;
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const w = toWorld(e.clientX, e.clientY);
+    loupe = { sx: e.clientX - rect.left, sy: e.clientY - rect.top, wx: w.x, wy: w.y };
+  }
+
+  function drawLoupe() {
+    if (!loupe || !loupeCanvas || !canvas || cssW <= 0) return;
+    const lc = loupeCanvas.getContext('2d');
+    if (!lc) return;
+    const W = loupeCanvas.width;
+    const H = loupeCanvas.height;
+    const d = canvas.width / cssW;
+    const mag = 2.5;
+    const srcWcss = W / d / mag;
+    const srcHcss = H / d / mag;
+    const srcW = srcWcss * d;
+    const srcH = srcHcss * d;
+    const cx = loupe.sx * d;
+    const cy = loupe.sy * d;
+    lc.setTransform(1, 0, 0, 1, 0, 0);
+    lc.fillStyle = '#ffffff';
+    lc.fillRect(0, 0, W, H);
+    lc.drawImage(canvas, cx - srcW / 2, cy - srcH / 2, srcW, srcH, 0, 0, W, H);
+    // Crosshair at the touch point (loupe center).
+    lc.strokeStyle = '#ff0000';
+    lc.lineWidth = 1;
+    lc.beginPath();
+    lc.moveTo(W / 2 - 10, H / 2);
+    lc.lineTo(W / 2 + 10, H / 2);
+    lc.moveTo(W / 2, H / 2 - 10);
+    lc.lineTo(W / 2, H / 2 + 10);
+    lc.stroke();
+    lc.beginPath();
+    lc.arc(W / 2, H / 2, 6, 0, Math.PI * 2);
+    lc.stroke();
+    // Snapped grid point marker.
+    const scale = app.zoom / 100;
+    const snap = snapPt({ x: loupe.wx, y: loupe.wy });
+    const snapSx = app.panX + snap.x * scale;
+    const snapSy = app.panY + snap.y * scale;
+    const lx = ((snapSx - (loupe.sx - srcWcss / 2)) / srcWcss) * W;
+    const ly = ((snapSy - (loupe.sy - srcHcss / 2)) / srcHcss) * H;
+    if (lx >= 0 && lx <= W && ly >= 0 && ly <= H) {
+      lc.strokeStyle = '#0078d7';
+      lc.beginPath();
+      lc.arc(lx, ly, 5, 0, Math.PI * 2);
+      lc.stroke();
+      lc.fillStyle = '#0078d7';
+      lc.fillRect(lx - 1, ly - 1, 2, 2);
+    }
+    lc.strokeStyle = '#000000';
+    lc.lineWidth = 2;
+    lc.strokeRect(1, 1, W - 2, H - 2);
+  }
+
+  function focusSoftInput() {
+    try {
+      softInput?.focus({ preventScroll: true });
+    } catch {
+      try {
+        softInput?.focus();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function onSoftInput(e: Event) {
+    const el = e.currentTarget as HTMLInputElement;
+    const ie = e as InputEvent;
+    if (ie.inputType && ie.inputType.startsWith('delete')) {
+      app.pokeKeyDown('Backspace');
+    } else if (ie.data) {
+      for (const ch of ie.data) app.pokeKeyDown(ch);
+    }
+    el.value = '';
+  }
+
+  function onSoftKeyDown(e: KeyboardEvent) {
+    const handled = ['Backspace', 'Delete', 'Enter', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key);
+    if (e.key === 'Escape') {
+      softInput?.blur();
+      app.pokeFocusId = null;
+      e.preventDefault();
+      return;
+    }
+    if (!handled) return;
+    if (app.pokeKeyDown(e.key)) e.preventDefault();
+  }
+
   function draw() {
     if (!ctx || !canvas) return;
     const w = cssW;
@@ -417,6 +512,7 @@
     }
 
     ctx.setTransform(d, 0, 0, d, 0, 0);
+    drawLoupe();
   }
 
   function resize() {
@@ -451,6 +547,7 @@
     void appearPreview;
     void appearCreate;
     void appearTool;
+    void loupe;
     void ghostMoves;
     void hiddenWireIdx;
     void ghostWires;
@@ -463,6 +560,13 @@
     void cssH;
     void dpr;
     scheduleDraw();
+  });
+
+  // Dismiss the soft-keyboard input when poke focus is cleared.
+  $effect(() => {
+    if (app.pokeFocusId === null && softInput && document.activeElement === softInput) {
+      softInput.blur();
+    }
   });
 
   // Leaving wiring mode cancels any pending chain.
@@ -533,11 +637,22 @@
     for (let i = comps.length - 1; i >= 0; i--) {
       if (componentContains(comps[i], app.simMemory, wx, wy)) return comps[i];
     }
+    if (activePointerType === 'touch') {
+      const tol = 16 / (app.zoom / 100);
+      for (let i = comps.length - 1; i >= 0; i--) {
+        const b = componentBounds(comps[i], app.simMemory);
+        if (!b) continue;
+        const cx = Math.max(b.x, Math.min(b.x + b.w, wx));
+        const cy = Math.max(b.y, Math.min(b.y + b.h, wy));
+        if (Math.hypot(wx - cx, wy - cy) <= tol) return comps[i];
+      }
+    }
     return null;
   }
 
   function wireHit(wx: number, wy: number): WireData | null {
-    const tol = Math.max(3, 5 / (app.zoom / 100));
+    const touch = activePointerType === 'touch';
+    const tol = Math.max(touch ? 10 : 3, (touch ? 16 : 5) / (app.zoom / 100));
     const wires = app.currentCircuit.wires;
     for (let i = wires.length - 1; i >= 0; i--) {
       if (wireNear(wires[i], wx, wy, tol)) return wires[i];
@@ -547,7 +662,7 @@
 
   function wireEndpointHit(wx: number, wy: number): DragWireState | null {
     if (app.selWires.length === 0) return null;
-    const tol = 6 / (app.zoom / 100);
+    const tol = (activePointerType === 'touch' ? 16 : 6) / (app.zoom / 100);
     const wires = app.currentCircuit.wires;
     for (const id of app.selWires) {
       const w = wires.find((x) => x.id === id);
@@ -595,6 +710,12 @@
     | 'chain';
 
   const pointers = new Map<number, Pt>();
+  let activePointerType = '';
+  let loupe = $state<{ sx: number; sy: number; wx: number; wy: number } | null>(null);
+  let loupeCanvas: HTMLCanvasElement | undefined = $state();
+  let softInput: HTMLInputElement | undefined = $state();
+  const loupeLeft = $derived(loupe ? Math.max(4, Math.min(Math.max(4, cssW - 140), loupe.sx - 66)) : 0);
+  const loupeTop = $derived(loupe ? Math.max(4, loupe.sy - 172) : 0);
   let mode: Mode = 'none';
   let startClient: Pt = { x: 0, y: 0 };
   let startPan: Pt = { x: 0, y: 0 };
@@ -691,6 +812,7 @@
     appearDrag = null;
     appearPreview = null;
     appearCreate = null;
+    loupe = null;
     mode = 'none';
   }
 
@@ -872,6 +994,15 @@
     longFired = false;
     pressClient = { x: e.clientX, y: e.clientY };
     const tool = app.selectedTool;
+    activePointerType = e.pointerType;
+    if (tool !== 'poke') {
+      try {
+        softInput?.blur();
+      } catch {
+        /* ignore */
+      }
+    }
+    updateLoupe(e);
 
     // Appearance editor handles its own pointer logic.
     if (app.editorView === 'appearance') {
@@ -939,6 +1070,14 @@
         if (hit) {
           activePoke = { token: hit.token, compId: hit.compId };
           mode = 'poke';
+          if (
+            hit.token.kind === 'kbd' ||
+            hit.token.kind === 'focus' ||
+            hit.token.kind === 'mem' ||
+            hit.token.kind === 'shiftreg'
+          ) {
+            focusSoftInput();
+          }
         } else {
           startPanFrom({ x: e.clientX, y: e.clientY });
         }
@@ -998,6 +1137,7 @@
       return;
     }
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    updateLoupe(e);
 
     if (mode === 'pinch') {
       if (pointers.size < 2) return;
@@ -1232,7 +1372,17 @@
     tapSubName = null;
     if (kind === 'poke' && w) {
       const hit = app.pokeAt(w.x, w.y);
-      if (hit) app.releasePokeAt(hit, w.x, w.y);
+      if (hit) {
+        app.releasePokeAt(hit, w.x, w.y);
+        if (
+          hit.token.kind === 'kbd' ||
+          hit.token.kind === 'focus' ||
+          hit.token.kind === 'mem' ||
+          hit.token.kind === 'shiftreg'
+        ) {
+          focusSoftInput();
+        }
+      }
     } else if (kind === 'place' && w && tool) {
       const p = snapPt(w);
       app.placeComponent(tool, p.x, p.y);
@@ -1249,6 +1399,10 @@
   function endPointer(e: PointerEvent) {
     if (!pointers.has(e.pointerId)) return;
     pointers.delete(e.pointerId);
+    if (pointers.size === 0) {
+      activePointerType = '';
+      loupe = null;
+    }
     try {
       canvas.releasePointerCapture(e.pointerId);
     } catch {
@@ -1619,6 +1773,25 @@
       <span class="appear-hint">Appearance of {app.currentCircuitName} — drag shapes to move</span>
     </div>
   {/if}
+
+  {#if loupe}
+    <div class="loupe" style:left={`${loupeLeft}px`} style:top={`${loupeTop}px`} aria-hidden="true">
+      <canvas bind:this={loupeCanvas} width="264" height="176"></canvas>
+    </div>
+  {/if}
+
+  <input
+    bind:this={softInput}
+    class="soft-input"
+    type="text"
+    autocomplete="off"
+    autocapitalize="none"
+    autocorrect="off"
+    spellcheck="false"
+    aria-label="Poke keyboard input"
+    oninput={onSoftInput}
+    onkeydown={onSoftKeyDown}
+  />
 </div>
 
 <style>
@@ -1718,6 +1891,39 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .loupe {
+    position: absolute;
+    z-index: 55;
+    width: 132px;
+    height: 88px;
+    border: 2px solid #000000;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #ffffff;
+    box-shadow: 2px 3px 8px rgba(0, 0, 0, 0.35);
+    pointer-events: none;
+  }
+
+  .loupe canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .soft-input {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    width: 8px;
+    height: 8px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    opacity: 0.01;
+    font-size: 16px;
+    pointer-events: none;
   }
 
   .ctx-sep {
