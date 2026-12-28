@@ -358,6 +358,30 @@
           <path d="M2 7h10M7 2v10" stroke="currentColor" stroke-width="2" />
         </svg>
       </button>
+      <button
+        type="button"
+        class="m-zbtn"
+        aria-label="Undo"
+        disabled={!app.canUndo}
+        onclick={() => app.undo()}
+      >
+        <svg width="15" height="15" viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5.5 2.5 L2.5 5.5 L5.5 8.5 M2.5 5.5 H9 a2.5 2.5 0 0 1 0 5 H6" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="m-zbtn"
+        aria-label="Redo"
+        disabled={!app.canRedo}
+        onclick={() => app.redo()}
+      >
+        <svg width="15" height="15" viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <g transform="translate(14 0) scale(-1 1)">
+            <path d="M5.5 2.5 L2.5 5.5 L5.5 8.5 M2.5 5.5 H9 a2.5 2.5 0 0 1 0 5 H6" />
+          </g>
+        </svg>
+      </button>
       <span class="m-zspacer"></span>
       <button
         type="button"
@@ -682,6 +706,10 @@
   .m-zbtn.on {
     background: #cce8ff;
     border-color: #0078d7;
+  }
+
+  .m-zbtn:disabled {
+    opacity: 0.35;
   }
 
   .m-zlabel {

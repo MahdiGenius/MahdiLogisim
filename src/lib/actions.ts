@@ -1,7 +1,7 @@
 // Central dispatcher for menu actions (Milestone 1).
 
 import type { AppState } from './state.svelte';
-import { exportImage, pickCircFile, printCircuit } from './sim/fileOps';
+import { exportImage, pickCircFile, printCircuit, shareCirc, shareImage } from './sim/fileOps';
 
 function projectStats(app: AppState): string {
   const cur = app.currentCircuit;
@@ -51,6 +51,17 @@ export function runAction(app: AppState, action: string): void {
       break;
     case 'file.exportImage':
       exportImage(app);
+      break;
+    case 'file.share':
+      void shareCirc(app);
+      break;
+    case 'file.shareImage':
+      void shareImage(app);
+      break;
+    case 'file.install':
+      void app.installApp().then((ok) => {
+        if (!ok) app.notify('Install is not available here — use your browser menu (Add to Home Screen)');
+      });
       break;
     case 'file.print':
       printCircuit(app);

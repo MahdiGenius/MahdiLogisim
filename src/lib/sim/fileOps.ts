@@ -2,6 +2,7 @@
 // plus PNG image export and printing of the current circuit.
 
 import type { AppState } from '../state.svelte';
+import { serializeCirc } from './circ';
 import { buildTopology } from './engine';
 import { componentBounds, paintCircuit, type PaintEnv } from './paint';
 import { Value } from './value';
@@ -71,6 +72,43 @@ export function exportImage(app: AppState): void {
     }
     downloadBlob(blob, `${app.projectName || 'circuit'}.png`);
   }, 'image/png');
+}
+
+async function shareFile(file: File, fallback: () => void): Promise<void> {
+  const nav = navigator as Navigator & { canShare?: (data: { files: File[] }) => boolean };
+  if (typeof nav.share === 'function' && nav.canShare?.({ files: [file] })) {
+    try {
+      await nav.share({ files: [file] });
+      return;
+    } catch (e) {
+      if ((e as Error)?.name === 'AbortError') return;
+    }
+  }
+  fallback();
+}
+
+/** File > Share Project... — share the .circ via Web Share, else download it. */
+export async function shareCirc(app: AppState): Promise<void> {
+  const xml = serializeCirc(app.project);
+  const name = `${app.projectName || 'circuit'}.circ`;
+  const file = new File([xml], name, { type: 'application/xml' });
+  await shareFile(file, () => downloadCirc(app.projectName || 'circuit', xml));
+}
+
+/** File > Share Image... — share a PNG of the circuit, else download it. */
+export async function shareImage(app: AppState): Promise<void> {
+  const canvas = renderCircuitCanvas(app);
+  if (!canvas) {
+    app.notify('Nothing to share');
+    return;
+  }
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) {
+    app.notify('Image export failed');
+    return;
+  }
+  const file = new File([blob], `${app.projectName || 'circuit'}.png`, { type: 'image/png' });
+  await shareFile(file, () => downloadBlob(blob, file.name));
 }
 
 /** File > Print... — print the rendered circuit image. */

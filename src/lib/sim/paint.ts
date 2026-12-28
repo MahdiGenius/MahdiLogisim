@@ -101,6 +101,8 @@ export interface PaintEnv {
   values: Value[];
   memory: SimMemory;
   showState: boolean;
+  /** current zoom scale (1 = 100%); port dots grow slightly at low zoom for touch */
+  zoomScale?: number;
   selComps?: ReadonlySet<string>;
   selWires?: ReadonlySet<string>;
   /** components being dragged: drawn as ghosts at the target location */
@@ -520,10 +522,12 @@ function portValue(ct: CompTopo, env: PaintEnv, index: number): Value {
 }
 
 function drawPortDots(ctx: Ctx, ct: CompTopo, env: PaintEnv): void {
+  const zs = env.zoomScale ?? 1;
+  const r = zs < 1 ? Math.min(5, 2.2 / zs) : 2;
   for (const p of ct.ports) {
     const v = env.values[p.net] ?? Value.NIL;
     ctx.fillStyle = cssColor(env.showState ? v.getColor() : BLACK);
-    fillCircle(ctx, p.dx, p.dy, 2);
+    fillCircle(ctx, p.dx, p.dy, r);
   }
 }
 

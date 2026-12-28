@@ -388,6 +388,15 @@
     lc.strokeRect(1, 1, W - 2, H - 2);
   }
 
+  function buzz(ms: number) {
+    if (activePointerType !== 'touch') return;
+    try {
+      navigator.vibrate?.(ms);
+    } catch {
+      /* ignore */
+    }
+  }
+
   function focusSoftInput() {
     try {
       softInput?.focus({ preventScroll: true });
@@ -448,6 +457,7 @@
       selWires: app.selWires.length > 0 ? new Set(app.selWires) : undefined,
       ghostMoves: ghostMoves ?? undefined,
       hiddenWires: hiddenWireIdx ?? undefined,
+      zoomScale: scale,
     };
 
     ctx.setTransform(d * scale, 0, 0, d * scale, d * app.panX, d * app.panY);
@@ -915,6 +925,7 @@
       previewFrom = { ...portPt };
       previewTo = { ...portPt };
       mode = 'wiring';
+      buzz(6);
       return;
     }
 
@@ -971,7 +982,7 @@
       return;
     }
     const segs = segmentsBetween(chainAnchor, p);
-    if (segs.length > 0) app.addWires(segs, false);
+    if (segs.length > 0 && app.addWires(segs, false)) buzz(10);
     chainAnchor = p;
     previewFrom = p;
     previewTo = p;
@@ -1384,7 +1395,7 @@
     }
     if (end && (end.x !== start.x || end.y !== start.y)) {
       const segs = segmentsBetween(start, end);
-      if (segs.length > 0) app.addWires(segs, false);
+      if (segs.length > 0 && app.addWires(segs, false)) buzz(10);
       clearWiringState();
       mode = 'none';
     } else {

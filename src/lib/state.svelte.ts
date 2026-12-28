@@ -180,6 +180,13 @@ export class AppState {
   mobileDrawerTab = $state<'explorer' | 'attributes'>('explorer');
   mobileMenuOpen = $state(false);
 
+  // ----- PWA install prompt + multi-tab autosave warning -----
+  installAvailable = $state(false);
+  tabConflict = $state(false);
+  private deferredInstallPrompt: { prompt: () => Promise<void> } | null = null;
+  private tabChannel: BroadcastChannel | null = null;
+  private ownTabId = `tab_${Math.random().toString(36).slice(2, 10)}`;
+
   // ----- Toast message -----
   toast = $state<string | null>(null);
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -210,6 +217,29 @@ export class AppState {
         this.persist();
         void this.flushAutosave();
       });
+      window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        this.deferredInstallPrompt = e as unknown as { prompt: () => Promise<void> };
+        this.installAvailable = true;
+      });
+      window.addEventListener('appinstalled', () => {
+        this.deferredInstallPrompt = null;
+        this.installAvailable = false;
+      });
+      try {
+        if (typeof BroadcastChannel !== 'undefined') {
+          this.tabChannel = new BroadcastChannel('mahdilogisim-tabs');
+          this.tabChannel.onmessage = (ev) => {
+            const d = ev.data as { from?: string } | null;
+            if (d && d.from && d.from !== this.ownTabId && !this.tabConflict) {
+              this.tabConflict = true;
+              this.notify('Another MahdiLogisim tab is open — autosaves may conflict between tabs');
+            }
+          };
+        }
+      } catch {
+        this.tabChannel = null;
+      }
     }
     void this.hydrateAutosave();
   }
@@ -1527,9 +1557,27 @@ export class AppState {
     }, 450);
   }
 
-  private persistAutosaveNow(): Promise<void> {
+  /** Prompt the PWA install flow when the browser offered it. */
+  async installApp(): Promise<boolean> {
+    if (!this.deferredInstallPrompt) return false;
+    try {
+      await this.deferredInstallPrompt.prompt();
+    } catch {
+      /* dismissed */
+    }
+    this.deferredInstallPrompt = null;
+    this.installAvailable = false;
+    return true;
+  }
+
+  private async persistAutosaveNow(): Promise<void> {
     const snapshot = cloneProject(this.project);
-    return saveAutosave({ name: this.projectName, project: snapshot, savedAt: Date.now() });
+    await saveAutosave({ name: this.projectName, project: snapshot, savedAt: Date.now() });
+    try {
+      this.tabChannel?.postMessage({ type: 'autosave', from: this.ownTabId, at: Date.now() });
+    } catch {
+      /* channel unavailable */
+    }
   }
 
   private async flushAutosave(): Promise<void> {

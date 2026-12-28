@@ -72,6 +72,10 @@ plus the Milestone 4 touch/offline launch polish:
     (PNG) and File > Print render the sheet; Simulate > Logging records labeled signals
     to CSV; Help contains the User's Guide and a first-circuit tutorial. The PWA precache
     (app shell, icons, manifest) is verified service-worker-active for offline use.
+  - *Mobile polish (v1.1):* Undo/Redo buttons on the mobile bar, File > Install App for
+    the PWA prompt, File > Share Project/Image via the Web Share API (with download
+    fallback), larger port dots at low zoom, haptic ticks when a wire connects, and a
+    warning when another tab autosaves the same session.
 - **Simulation engine** — bit-bundle nets with junction merging, width checks, tri-state
   and error propagation, fixed-point settling with oscillation detection, persistent
   component state, Poke press/release, live wire and port coloring, Probe/LED readouts,
