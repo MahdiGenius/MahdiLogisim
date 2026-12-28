@@ -110,7 +110,7 @@
         <div class="dlg-body about-body">
           <img class="about-icon px" src="/img/logisim-icon-48.png" width="48" height="48" alt="" />
           <div class="about-text">
-            <h2>MahdiLogisim <span>1.0.0</span></h2>
+            <h2>MahdiLogisim <span>1.0.1</span></h2>
             <p>
               A browser rebuild of Logisim 2.7.2 for Al-Safwa University — Computer Techniques
               Engineering. Design and simulate logic circuits on desktop, Android and iPhone.

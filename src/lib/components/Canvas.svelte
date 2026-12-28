@@ -31,6 +31,7 @@
     appearShapeBBox,
     componentBounds,
     componentContains,
+    componentPortLocations,
     drawSelectionHandles,
     paintAppearanceSpec,
     paintCircuit,
@@ -673,6 +674,28 @@
     return null;
   }
 
+  /** Nearest component port within tolerance of a world point (for wire snapping). */
+  function portHitAt(wx: number, wy: number): Pt | null {
+    const tol = activePointerType === 'touch' ? 16 / (app.zoom / 100) : Math.max(5, 8 / (app.zoom / 100));
+    let best: Pt | null = null;
+    let bestD = Infinity;
+    for (const comp of app.currentCircuit.comps) {
+      for (const p of componentPortLocations(comp)) {
+        const d = Math.hypot(wx - p.x, wy - p.y);
+        if (d <= tol && d < bestD) {
+          bestD = d;
+          best = { x: p.x, y: p.y };
+        }
+      }
+    }
+    return best;
+  }
+
+  /** Snap a wire endpoint to a nearby port when close, else to the 10-unit grid. */
+  function snapForWire(p: Pt): Pt {
+    return portHitAt(p.x, p.y) ?? snapPt(p);
+  }
+
   function reduceSelectionTo(target: { kind: 'comp' | 'wire'; id: string }) {
     if (target.kind === 'comp') app.setSelection([target.id], []);
     else app.setSelection([], [target.id]);
@@ -884,6 +907,17 @@
       }
     }
 
+    // Dragging from a component port with the Edit tool draws a wire
+    // (Logisim behavior); dragging from the component body moves it.
+    const portPt = portHitAt(w.x, w.y);
+    if (portPt) {
+      wireDragStart = { ...portPt };
+      previewFrom = { ...portPt };
+      previewTo = { ...portPt };
+      mode = 'wiring';
+      return;
+    }
+
     const comp = compHit(w.x, w.y);
     if (comp) {
       if (e.shiftKey) {
@@ -930,7 +964,7 @@
 
   function commitChainClick(e: PointerEvent) {
     if (!chainAnchor) return;
-    const p = snapPt(toWorld(e.clientX, e.clientY));
+    const p = snapForWire(toWorld(e.clientX, e.clientY));
     if (p.x === chainAnchor.x && p.y === chainAnchor.y) {
       clearWiringState();
       mode = 'none';
@@ -1036,7 +1070,7 @@
         commitChainClick(e);
         return;
       }
-      const p = snapPt(toWorld(e.clientX, e.clientY));
+      const p = snapForWire(toWorld(e.clientX, e.clientY));
       wireDragStart = p;
       previewFrom = p;
       previewTo = p;
@@ -1256,13 +1290,13 @@
     }
 
     if (mode === 'wiring') {
-      const p = snapPt(toWorld(e.clientX, e.clientY));
+      const p = snapForWire(toWorld(e.clientX, e.clientY));
       previewTo = p;
       return;
     }
 
     if (mode === 'chain') {
-      const p = snapPt(toWorld(e.clientX, e.clientY));
+      const p = snapForWire(toWorld(e.clientX, e.clientY));
       previewTo = p;
       return;
     }
@@ -1293,7 +1327,7 @@
     if (!st || cancelled) return;
     const w = app.currentCircuit.wires.find((x) => x.id === st.wireId);
     if (!w) return;
-    const p = snapPt(toWorld(e.clientX, e.clientY));
+    const p = snapForWire(toWorld(e.clientX, e.clientY));
     const ox = st.end === 'start' ? w.x1 : w.x2;
     const oy = st.end === 'start' ? w.y1 : w.y2;
     if (p.x === ox && p.y === oy) return;
@@ -1341,7 +1375,7 @@
       return;
     }
     const start = wireDragStart;
-    const end = previewTo ? snapPt(previewTo) : null;
+    const end = previewTo ? snapForWire(previewTo) : null;
     wireDragStart = null;
     if (!start) {
       clearWiringState();
