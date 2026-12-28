@@ -140,11 +140,33 @@ export function buildMenus(app: AppState): MenuDef[] {
         },
         { label: 'Unload Libraries...', action: 'project.unloadLibraries' },
         SEP,
-        { label: 'Move Circuit Up', disabled: true },
-        { label: 'Move Circuit Down', disabled: true },
-        { label: 'Set As Main Circuit', disabled: true },
-        { label: 'Remove Circuit', disabled: true },
-        { label: 'Revert To Default Appearance', disabled: true },
+        {
+          label: 'Move Circuit Up',
+          disabled: app.circuits.findIndex((c) => c.name === app.currentCircuitName) <= 0,
+          action: 'project.moveCircuitUp',
+        },
+        {
+          label: 'Move Circuit Down',
+          disabled:
+            app.circuits.findIndex((c) => c.name === app.currentCircuitName) >= app.circuits.length - 1,
+          action: 'project.moveCircuitDown',
+        },
+        {
+          label: 'Set As Main Circuit',
+          disabled: app.project.main === app.currentCircuitName,
+          action: 'project.setMain',
+        },
+        {
+          label: 'Remove Circuit',
+          disabled:
+            app.circuits.length <= 1 || app.circuitIsReferenced(app.currentCircuitName),
+          action: 'project.removeCircuit',
+        },
+        {
+          label: 'Revert To Default Appearance',
+          disabled: !app.currentCircuit.attrs?.__appearance && !app.currentCircuit.attrs?.__appearRaw,
+          action: 'project.revertAppearance',
+        },
         SEP,
         {
           label: 'View Toolbox',

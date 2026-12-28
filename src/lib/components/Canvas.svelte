@@ -2,9 +2,17 @@
   import { onMount } from 'svelte';
   import { app, MAX_ZOOM, MIN_ZOOM } from '../state.svelte';
   import {
+    LIB_SUBCIRCUIT,
+    SUBCIRCUIT_DEF,
     TOOL_PLACEMENTS,
+    defaultAppearanceSpec,
     gateInputs,
     getCompDef,
+    interfacePinsOf,
+    parseAppearanceSpec,
+    subcircuitInstanceAttrs,
+    type AppearanceSpec,
+    type AppearShape,
     type CompDef,
     type ToolId,
     type ToolPlacement,
@@ -20,9 +28,11 @@
     type WireData,
   } from '../sim/model';
   import {
+    appearShapeBBox,
     componentBounds,
     componentContains,
     drawSelectionHandles,
+    paintAppearanceSpec,
     paintCircuit,
     paintGhostAt,
     type PaintEnv,
@@ -54,6 +64,14 @@
   let previewTo = $state<Pt | null>(null);
   let hoverPt = $state<Pt | null>(null);
   let ctxMenu = $state.raw<CtxMenu | null>(null);
+
+  // Appearance editor state (Milestone 3)
+  type AppearTool = 'select' | 'rect' | 'oval' | 'line' | 'text' | 'port';
+  let appearTool = $state<AppearTool>('select');
+  let appearSel = $state<number | null>(null);
+  let appearPreview = $state<{ index: number; shape: AppearShape } | null>(null);
+  let appearCreate = $state<{ type: 'rect' | 'oval' | 'line'; start: Pt; cur: Pt } | null>(null);
+  let appearDrag: { index: number; startX: number; startY: number; orig: AppearShape; moved: boolean } | null = null;
 
   interface CtxItem {
     label?: string;
@@ -155,6 +173,160 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Appearance editor (Milestone 3): shapes are anchor-relative; anchor is at
+  // the world origin of the appearance view.
+  // ---------------------------------------------------------------------------
+
+  function currentAppearSpec(): AppearanceSpec {
+    const c = app.currentCircuit;
+    return parseAppearanceSpec(c.attrs?.__appearance) ?? defaultAppearanceSpec(interfacePinsOf(c));
+  }
+
+  function cloneShape(s: AppearShape): AppearShape {
+    return JSON.parse(JSON.stringify(s)) as AppearShape;
+  }
+
+  function shiftShape(sIn: AppearShape, dx: number, dy: number): AppearShape {
+    const s = cloneShape(sIn);
+    s.x += dx;
+    s.y += dy;
+    if (s.points) s.points = s.points.map(([x, y]) => [x + dx, y + dy]);
+    if (s.d) {
+      let parity = 0;
+      s.d = s.d.replace(/-?\d+(?:\.\d+)?/g, (m) => {
+        const v = Number(m) + (parity++ % 2 === 0 ? dx : dy);
+        return Number.isInteger(v) ? `${v}` : `${Math.round(v * 10) / 10}`;
+      });
+    }
+    return s;
+  }
+
+  function distToSeg(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 === 0 ? 0 : ((px - x1) * dx + (py - y1) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  function appearShapeAt(spec: AppearanceSpec, x: number, y: number): number {
+    for (let i = spec.shapes.length - 1; i >= 0; i--) {
+      const s = spec.shapes[i];
+      if (s.type === 'line' || s.type === 'poly') {
+        const pts = s.points ?? [[s.x, s.y]];
+        for (let j = 0; j + 1 < pts.length; j++) {
+          if (distToSeg(x, y, pts[j][0], pts[j][1], pts[j + 1][0], pts[j + 1][1]) <= 6) return i;
+        }
+        continue;
+      }
+      const b = appearShapeBBox(s);
+      if (x >= b.x - 2 && x <= b.x + b.w + 2 && y >= b.y - 2 && y <= b.y + b.h + 2) return i;
+    }
+    return -1;
+  }
+
+  function deleteSelectedAppear() {
+    if (appearSel === null) return;
+    const spec = currentAppearSpec();
+    if (appearSel < 0 || appearSel >= spec.shapes.length) return;
+    spec.shapes.splice(appearSel, 1);
+    appearSel = null;
+    appearPreview = null;
+    app.setAppearanceSpec(spec, 'Delete Appearance Shape');
+  }
+
+  function drawAppearance() {
+    if (!ctx) return;
+    const spec = currentAppearSpec();
+    let shown = spec;
+    if (appearPreview) {
+      shown = {
+        facing: spec.facing,
+        shapes: spec.shapes.map((s, i) => (i === appearPreview!.index ? appearPreview!.shape : s)),
+      };
+    }
+    paintAppearanceSpec(ctx, shown, false, '#000', appearSel ?? -1);
+    // Port pin labels.
+    const pins = interfacePinsOf(app.currentCircuit);
+    const byLoc = new Map(pins.map((p) => [p.pinLoc, p]));
+    ctx.fillStyle = '#000';
+    ctx.font = '10px Arial, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    for (const s of shown.shapes) {
+      if (s.type !== 'port') continue;
+      const pin = s.pinLoc ? byLoc.get(s.pinLoc) : undefined;
+      const label = pin ? pin.label || pin.pinLoc : (s.pinLoc ?? '?');
+      if (label) ctx.fillText(label, s.x + 7, s.y - 6);
+    }
+    if (appearCreate) {
+      const a = appearCreate.start;
+      const b = appearCreate.cur;
+      ctx.strokeStyle = '#808080';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      if (appearCreate.type === 'line') {
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      } else {
+        ctx.strokeRect(Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(b.x - a.x), Math.abs(b.y - a.y));
+      }
+      ctx.setLineDash([]);
+    }
+  }
+
+  function handleAppearDown(e: PointerEvent) {
+    const w = toWorld(e.clientX, e.clientY);
+    const p = snapPt(w);
+    const spec = currentAppearSpec();
+    if (appearTool === 'text') {
+      const txt = window.prompt('Appearance text:', 'label');
+      if (txt) {
+        spec.shapes.push({
+          type: 'text', x: p.x, y: p.y, w: 0, h: 0,
+          text: txt, fontSize: 12, textAnchor: 'start', stroke: '#000000',
+        });
+        appearSel = spec.shapes.length - 1;
+        app.setAppearanceSpec(spec, 'Add Appearance Text');
+      }
+      mode = 'none';
+      return;
+    }
+    if (appearTool === 'port') {
+      const pins = interfacePinsOf(app.currentCircuit);
+      if (pins.length === 0) {
+        app.notify('Add Pins in Layout view first — they become appearance ports');
+        mode = 'none';
+        return;
+      }
+      const used = new Set(spec.shapes.filter((s) => s.type === 'port').map((s) => s.pinLoc));
+      const pin = pins.find((pp) => !used.has(pp.pinLoc)) ?? pins[0];
+      spec.shapes.push({ type: 'port', x: p.x, y: p.y, w: 8, h: 8, pinLoc: pin.pinLoc });
+      appearSel = spec.shapes.length - 1;
+      app.setAppearanceSpec(spec, 'Add Appearance Port');
+      mode = 'none';
+      return;
+    }
+    if (appearTool === 'select') {
+      const hit = appearShapeAt(spec, w.x, w.y);
+      appearSel = hit >= 0 ? hit : null;
+      if (hit >= 0) {
+        appearDrag = { index: hit, startX: w.x, startY: w.y, orig: cloneShape(spec.shapes[hit]), moved: false };
+        appearPreview = { index: hit, shape: cloneShape(spec.shapes[hit]) };
+        mode = 'none';
+      } else {
+        startPanFrom({ x: e.clientX, y: e.clientY });
+      }
+      return;
+    }
+    appearCreate = { type: appearTool, start: p, cur: p };
+    mode = 'appearCreate';
+  }
+
   function draw() {
     if (!ctx || !canvas) return;
     const w = cssW;
@@ -184,6 +356,12 @@
 
     ctx.setTransform(d * scale, 0, 0, d * scale, d * app.panX, d * app.panY);
 
+    if (app.editorView === 'appearance') {
+      drawAppearance();
+      ctx.setTransform(d, 0, 0, d, 0, 0);
+      return;
+    }
+
     paintCircuit(ctx, circuit, env);
 
     if (app.selectedTool === 'edit') {
@@ -212,6 +390,15 @@
       const def = getCompDef(pl.lib, pl.name);
       if (def) {
         paintGhostAt(ctx, def, ghostAttrs(def, pl), hoverPt.x, hoverPt.y, '#808080');
+      }
+    } else if (app.pendingSubcircuit && hoverPt) {
+      const target = app.circuits.find((c) => c.name === app.pendingSubcircuit);
+      if (target) {
+        const attrs = {
+          ...SUBCIRCUIT_DEF.defaults,
+          ...subcircuitInstanceAttrs(target),
+        } as Record<string, AttrValue>;
+        paintGhostAt(ctx, SUBCIRCUIT_DEF, attrs, hoverPt.x, hoverPt.y, '#808080');
       }
     }
 
@@ -258,6 +445,12 @@
     void app.selComponents;
     void app.selWires;
     void app.selectedTool;
+    void app.editorView;
+    void app.pendingSubcircuit;
+    void appearSel;
+    void appearPreview;
+    void appearCreate;
+    void appearTool;
     void ghostMoves;
     void hiddenWireIdx;
     void ghostWires;
@@ -398,6 +591,7 @@
     | 'dragWire'
     | 'marquee'
     | 'wiring'
+    | 'appearCreate'
     | 'chain';
 
   const pointers = new Map<number, Pt>();
@@ -427,9 +621,10 @@
   let chainAnchor: Pt | null = null;
 
   // Single-touch tap fallbacks (poke / place / text).
-  let tapMode: 'poke' | 'place' | 'text' | null = null;
+  let tapMode: 'poke' | 'place' | 'text' | 'subcircuit' | null = null;
   let tapWorld: Pt | null = null;
   let tapTool: ToolId | null = null;
+  let tapSubName: string | null = null;
 
   function clearLongTimer() {
     if (longTimer !== undefined) {
@@ -492,6 +687,10 @@
     tapMode = null;
     tapWorld = null;
     tapTool = null;
+    tapSubName = null;
+    appearDrag = null;
+    appearPreview = null;
+    appearCreate = null;
     mode = 'none';
   }
 
@@ -674,6 +873,32 @@
     pressClient = { x: e.clientX, y: e.clientY };
     const tool = app.selectedTool;
 
+    // Appearance editor handles its own pointer logic.
+    if (app.editorView === 'appearance') {
+      handleAppearDown(e);
+      return;
+    }
+
+    // Pending subcircuit placement (Edit tool): click places the instance.
+    if (app.pendingSubcircuit && tool === 'edit') {
+      const w = toWorld(e.clientX, e.clientY);
+      if (isMouse) {
+        const p = snapPt(w);
+        const name = app.pendingSubcircuit;
+        app.pendingSubcircuit = null;
+        app.placeSubcircuit(name, p.x, p.y);
+        mode = 'none';
+      } else {
+        tapMode = 'subcircuit';
+        tapSubName = app.pendingSubcircuit;
+        tapWorld = w;
+        tapTool = null;
+        startPanFrom({ x: e.clientX, y: e.clientY });
+        mode = 'tapOrPan';
+      }
+      return;
+    }
+
     // Wiring tool: continue a chain, or begin a drag/click.
     if (tool === 'wiring') {
       if (chainAnchor) {
@@ -727,14 +952,16 @@
       return;
     }
 
-    // Text tool is not part of Milestone 1.
+    // Text tool: place a text label (edit it in the Attributes pane).
     if (tool === 'text') {
+      const w = toWorld(e.clientX, e.clientY);
       if (isMouse) {
-        app.notify('Text labels arrive in a later milestone');
-        startPanFrom({ x: e.clientX, y: e.clientY });
+        const p = snapPt(w);
+        app.placeText(p.x, p.y);
+        mode = 'none';
       } else {
         tapMode = 'text';
-        tapWorld = null;
+        tapWorld = w;
         tapTool = null;
         startPanFrom({ x: e.clientX, y: e.clientY });
         mode = 'tapOrPan';
@@ -751,6 +978,9 @@
     if (e.pointerType !== 'mouse') return;
     const w = toWorld(e.clientX, e.clientY);
     if (TOOL_PLACEMENTS[app.selectedTool]) {
+      const p = snapPt(w);
+      if (!hoverPt || hoverPt.x !== p.x || hoverPt.y !== p.y) hoverPt = p;
+    } else if (app.pendingSubcircuit) {
       const p = snapPt(w);
       if (!hoverPt || hoverPt.x !== p.x || hoverPt.y !== p.y) hoverPt = p;
     } else if (hoverPt) {
@@ -804,6 +1034,24 @@
       if (!moved || longFired) return;
       app.panX = startPan.x + dx;
       app.panY = startPan.y + dy;
+      return;
+    }
+
+    if (app.editorView === 'appearance') {
+      if (appearDrag) {
+        const w = toWorld(e.clientX, e.clientY);
+        const dx = Math.round((w.x - appearDrag.startX) / 10) * 10;
+        const dy = Math.round((w.y - appearDrag.startY) / 10) * 10;
+        if (dx !== 0 || dy !== 0) {
+          appearDrag.moved = true;
+          appearPreview = { index: appearDrag.index, shape: shiftShape(appearDrag.orig, dx, dy) };
+        }
+        return;
+      }
+      if (appearCreate) {
+        appearCreate = { ...appearCreate, cur: snapPt(toWorld(e.clientX, e.clientY)) };
+        return;
+      }
       return;
     }
 
@@ -977,17 +1225,24 @@
     const kind = tapMode;
     const w = tapWorld;
     const tool = tapTool;
+    const subName = tapSubName;
     tapMode = null;
     tapWorld = null;
     tapTool = null;
+    tapSubName = null;
     if (kind === 'poke' && w) {
       const hit = app.pokeAt(w.x, w.y);
       if (hit) app.releasePokeAt(hit, w.x, w.y);
     } else if (kind === 'place' && w && tool) {
       const p = snapPt(w);
       app.placeComponent(tool, p.x, p.y);
-    } else if (kind === 'text') {
-      app.notify('Text labels arrive in a later milestone');
+    } else if (kind === 'subcircuit' && w && subName) {
+      const p = snapPt(w);
+      app.pendingSubcircuit = null;
+      app.placeSubcircuit(subName, p.x, p.y);
+    } else if (kind === 'text' && w) {
+      const p = snapPt(w);
+      app.placeText(p.x, p.y);
     }
   }
 
@@ -1017,6 +1272,47 @@
     }
     if (pointers.size > 0) return;
     clearLongTimer();
+
+    if (app.editorView === 'appearance') {
+      if (appearDrag) {
+        if (appearDrag.moved && appearPreview && !cancelled) {
+          const spec = currentAppearSpec();
+          if (appearPreview.index >= 0 && appearPreview.index < spec.shapes.length) {
+            spec.shapes[appearPreview.index] = appearPreview.shape;
+            app.setAppearanceSpec(spec, 'Move Appearance Shape');
+          }
+        }
+        appearDrag = null;
+        appearPreview = null;
+      }
+      if (appearCreate && !cancelled) {
+        const a = appearCreate.start;
+        const b = appearCreate.cur;
+        const spec = currentAppearSpec();
+        let shape: AppearShape;
+        if (appearCreate.type === 'line') {
+          const end: [number, number] = b.x === a.x && b.y === a.y ? [a.x + 30, a.y] : [b.x, b.y];
+          shape = {
+            type: 'line', x: a.x, y: a.y, w: 0, h: 0,
+            points: [[a.x, a.y], end], stroke: '#000000', fill: 'none', sw: 1,
+          };
+        } else {
+          const wdt = Math.abs(b.x - a.x) || 30;
+          const hgt = Math.abs(b.y - a.y) || (appearCreate.type === 'oval' ? wdt : 20);
+          shape = {
+            type: appearCreate.type,
+            x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: wdt, h: hgt,
+            stroke: '#000000', fill: 'none', sw: 2,
+          };
+        }
+        spec.shapes.push(shape);
+        appearSel = spec.shapes.length - 1;
+        app.setAppearanceSpec(spec, 'Add Appearance Shape');
+      }
+      appearCreate = null;
+      mode = 'none';
+      return;
+    }
 
     switch (mode) {
       case 'pan':
@@ -1117,6 +1413,12 @@
       items.push({ label: 'Lower Selection', run: () => app.reorderSelection('down') });
       items.push({ label: 'Raise To Top', run: () => app.reorderSelection('top') });
       items.push({ label: 'Lower To Bottom', run: () => app.reorderSelection('bottom') });
+      if (app.selComponents.length === 1) {
+        const selComp = app.currentCircuit.comps.find((c) => c.id === app.selComponents[0]);
+        if (selComp && selComp.lib === LIB_SUBCIRCUIT) {
+          items.push({ label: 'View Subcircuit', run: () => app.switchCircuit(selComp.name) });
+        }
+      }
     } else if (app.selWires.length > 0) {
       items.push({ label: 'Add Vertex', disabled: !app.canAddVertex, run: () => app.primaryAddVertex() });
       items.push({ label: 'Remove Vertex', disabled: !app.canRemoveVertex, run: () => app.primaryRemoveVertex() });
@@ -1195,6 +1497,24 @@
           e.preventDefault();
           return;
         }
+      }
+    }
+    if (
+      app.editorView === 'appearance' &&
+      (e.key === 'Delete' || e.key === 'Backspace') &&
+      appearSel !== null
+    ) {
+      const t = e.target as HTMLElement | null;
+      const editing =
+        !!t &&
+        (t.tagName === 'INPUT' ||
+          t.tagName === 'TEXTAREA' ||
+          t.tagName === 'SELECT' ||
+          t.isContentEditable);
+      if (!editing) {
+        deleteSelectedAppear();
+        e.preventDefault();
+        return;
       }
     }
     if (e.key === 'Escape') {
@@ -1286,6 +1606,19 @@
       {/each}
     </div>
   {/if}
+
+  {#if app.editorView === 'appearance'}
+    <div class="appear-bar" role="toolbar" aria-label="Appearance tools">
+      <button type="button" class={appearTool === 'select' ? 'active' : ''} onclick={() => (appearTool = 'select')}>Select</button>
+      <button type="button" class={appearTool === 'rect' ? 'active' : ''} onclick={() => (appearTool = 'rect')}>Rectangle</button>
+      <button type="button" class={appearTool === 'oval' ? 'active' : ''} onclick={() => (appearTool = 'oval')}>Oval</button>
+      <button type="button" class={appearTool === 'line' ? 'active' : ''} onclick={() => (appearTool = 'line')}>Line</button>
+      <button type="button" class={appearTool === 'text' ? 'active' : ''} onclick={() => (appearTool = 'text')}>Text</button>
+      <button type="button" class={appearTool === 'port' ? 'active' : ''} onclick={() => (appearTool = 'port')}>Port</button>
+      <button type="button" disabled={appearSel === null} onclick={() => deleteSelectedAppear()}>Delete</button>
+      <span class="appear-hint">Appearance of {app.currentCircuitName} — drag shapes to move</span>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -1340,6 +1673,51 @@
 
   .ctx-item:disabled {
     color: #9a9a9a;
+  }
+
+  .appear-bar {
+    position: absolute;
+    left: 8px;
+    top: 8px;
+    z-index: 50;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px 6px;
+    background: #f0f0f0;
+    border: 1px solid #828790;
+    box-shadow: 1px 2px 5px rgba(0, 0, 0, 0.22);
+    font-family: Tahoma, 'Segoe UI', Verdana, sans-serif;
+    font-size: 11px;
+    max-width: calc(100% - 16px);
+    flex-wrap: wrap;
+  }
+
+  .appear-bar button {
+    height: 22px;
+    padding: 0 8px;
+    border: 1px solid #a0a0a0;
+    background: #ffffff;
+    font-family: inherit;
+    font-size: 11px;
+    cursor: default;
+  }
+
+  .appear-bar button.active {
+    background: #91c9f7;
+    border-color: #000000;
+  }
+
+  .appear-bar button:disabled {
+    color: #9a9a9a;
+  }
+
+  .appear-hint {
+    margin-left: 6px;
+    color: #404040;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .ctx-sep {

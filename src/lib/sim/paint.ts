@@ -70,9 +70,12 @@ import {
   probeRadix,
   pullResistorBounds,
   pullResistorValue,
+  effectiveAppearance,
   splitterInfo,
   splitterParams,
   widthOf,
+  type AppearanceSpec,
+  type AppearShape,
   type CompDef,
   type GateMeta,
   type LabelLayout,
@@ -2587,6 +2590,217 @@ function paintTty(ctx: Ctx, comp: ComponentData, ct: CompTopo, env: PaintEnv, gh
   void cols;
 }
 
+/** Bounding box of one appearance shape (anchor-relative). */
+export function appearShapeBBox(s: AppearShape): Bounds {
+  switch (s.type) {
+    case 'rect':
+    case 'oval':
+      return {
+        x: Math.min(s.x, s.x + s.w), y: Math.min(s.y, s.y + s.h),
+        w: Math.abs(s.w), h: Math.abs(s.h),
+      };
+    case 'port':
+      return { x: s.x - 4, y: s.y - 4, w: 8, h: 8 };
+    case 'text': {
+      const fs = s.fontSize ?? 10;
+      const tw = (s.text ?? '').length * fs * 0.6;
+      const x = s.textAnchor === 'end' ? s.x - tw : s.textAnchor === 'center' ? s.x - tw / 2 : s.x;
+      return { x, y: s.y - fs, w: tw, h: fs * 1.2 };
+    }
+    case 'line':
+    case 'poly': {
+      const pts = s.points ?? [[s.x, s.y]];
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const p of pts) {
+        x0 = Math.min(x0, p[0]); y0 = Math.min(y0, p[1]);
+        x1 = Math.max(x1, p[0]); y1 = Math.max(y1, p[1]);
+      }
+      return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+    }
+    case 'path': {
+      const nums = (s.d ?? '').match(/-?\d+(?:\.\d+)?/g) ?? [];
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i + 1 < nums.length; i += 2) {
+        x0 = Math.min(x0, Number(nums[i])); y0 = Math.min(y0, Number(nums[i + 1]));
+        x1 = Math.max(x1, Number(nums[i])); y1 = Math.max(y1, Number(nums[i + 1]));
+      }
+      if (!Number.isFinite(x0)) return { x: s.x, y: s.y, w: 1, h: 1 };
+      return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0) };
+    }
+  }
+}
+
+function execSvgPath(ctx: Ctx, d: string): void {
+  const tokens = d.match(/[MLQCHVZmlqchvz]|-?\d+(?:\.\d+)?/g) ?? [];
+  ctx.beginPath();
+  let cmd = 'M';
+  let i = 0;
+  let first = true;
+  const num = (): number => Number(tokens[i++] ?? 0);
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (/^[MLQCHVZmlqchvz]$/.test(t)) {
+      cmd = t.toUpperCase();
+      i++;
+      if (cmd === 'Z') {
+        ctx.closePath();
+        continue;
+      }
+    }
+    if (cmd === 'M') {
+      const x = num();
+      const y = num();
+      if (first) { ctx.moveTo(x, y); first = false; }
+      else ctx.lineTo(x, y);
+    } else if (cmd === 'L') {
+      ctx.lineTo(num(), num());
+    } else if (cmd === 'Q') {
+      const cx = num(), cy = num(), x = num(), y = num();
+      ctx.quadraticCurveTo(cx, cy, x, y);
+    } else if (cmd === 'C') {
+      const c1x = num(), c1y = num(), c2x = num(), c2y = num(), x = num(), y = num();
+      ctx.bezierCurveTo(c1x, c1y, c2x, c2y, x, y);
+    } else if (cmd === 'H') {
+      ctx.lineTo(num(), 0);
+    } else if (cmd === 'V') {
+      ctx.lineTo(0, num());
+    } else {
+      break;
+    }
+  }
+}
+
+function appearStrokeCss(s: AppearShape, ghost: boolean, ghostColor: string): string {
+  if (ghost) return ghostColor;
+  if (!s.stroke || s.stroke === 'none') return '#000';
+  return colorCssOf(s.stroke, '#000000');
+}
+
+function paintAppearShape(ctx: Ctx, s: AppearShape, ghost: boolean, ghostColor: string): void {
+  const strokeCss = appearStrokeCss(s, ghost, ghostColor);
+  const hasFill = !!s.fill && s.fill !== 'none';
+  ctx.lineWidth = s.sw ?? 1;
+  ctx.strokeStyle = strokeCss;
+  if (hasFill && !ghost) ctx.fillStyle = colorCssOf(s.fill!, '#000000');
+  switch (s.type) {
+    case 'rect':
+      if (hasFill && !ghost) ctx.fillRect(s.x, s.y, s.w, s.h);
+      ctx.strokeRect(s.x, s.y, s.w, s.h);
+      break;
+    case 'oval':
+      if (hasFill && !ghost) fillOval(ctx, s.x, s.y, s.w, s.h);
+      strokeOval(ctx, s.x, s.y, s.w, s.h);
+      break;
+    case 'line': {
+      const pts = s.points ?? [[s.x, s.y], [s.x + s.w, s.y + s.h]];
+      strokePolyline(ctx, pts);
+      break;
+    }
+    case 'poly': {
+      const pts = s.points ?? [];
+      if (pts.length < 2) break;
+      if (hasFill && !ghost) fillPolygon(ctx, pts.map((p) => p[0]), pts.map((p) => p[1]));
+      strokePolygon(ctx, pts.map((p) => p[0]), pts.map((p) => p[1]));
+      break;
+    }
+    case 'path':
+      execSvgPath(ctx, s.d ?? '');
+      if (hasFill && !ghost) ctx.fill();
+      ctx.stroke();
+      break;
+    case 'text': {
+      const fs = s.fontSize ?? 10;
+      const fam = s.fontFamily ?? 'SansSerif';
+      const halign = s.textAnchor === 'end' ? H_RIGHT : s.textAnchor === 'center' ? H_CENTER : H_LEFT;
+      drawTextRaw(ctx, s.text ?? '', s.x, s.y, halign, V_BASELINE, `${fam} plain ${fs}`, ghost ? ghostColor : '#000');
+      break;
+    }
+    case 'port':
+      ctx.fillStyle = ghost ? ghostColor : '#ffffff';
+      ctx.fillRect(s.x - 4, s.y - 4, 8, 8);
+      ctx.strokeRect(s.x - 4, s.y - 4, 8, 8);
+      break;
+  }
+  ctx.lineWidth = 1;
+}
+
+/** Paint an appearance spec (used by instance painting and the editor). */
+export function paintAppearanceSpec(
+  ctx: Ctx, spec: AppearanceSpec, ghost: boolean, ghostColor: string, selectedIndex = -1,
+): void {
+  spec.shapes.forEach((s, i) => {
+    paintAppearShape(ctx, s, ghost, ghostColor);
+    if (i === selectedIndex) {
+      const b = appearShapeBBox(s);
+      ctx.strokeStyle = '#ff0000';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(b.x - 1, b.y - 1, b.w + 2, b.h + 2);
+    }
+  });
+}
+
+function paintSubcircuit(ctx: Ctx, comp: ComponentData, ct: CompTopo, env: PaintEnv, ghost: boolean, ghostColor: string): void {
+  const attrs = comp.attrs;
+  const spec = effectiveAppearance(attrs);
+  const facing = facingOf(attrs);
+  ctx.save();
+  const rot = -(dirRadians(facing) - dirRadians(spec.facing));
+  if (rot !== 0) ctx.rotate(rot);
+  paintAppearanceSpec(ctx, spec, ghost, ghostColor);
+  ctx.restore();
+  if (ghost) return;
+  // Shared circuit label drawn centered in the box (CircuitAttributes clabel).
+  const shared = attrStr(attrs, '__subLabel', '');
+  if (shared) {
+    const bds = ct.def.bounds(attrs);
+    const lines = shared.replace(/\\n/g, '\n').split('\n');
+    const font = attrStr(attrs, '__subLabelFont', DEFAULT_FONT) || DEFAULT_FONT;
+    const fm = metricsOf(ctx, cssForFont(font));
+    const lineH = fm.asc + fm.desc;
+    const cx = bds.x + Math.trunc(bds.w / 2);
+    let y = bds.y + Math.trunc(bds.h / 2) - Math.trunc(((lines.length - 1) * lineH) / 2);
+    for (const line of lines) {
+      drawTextRaw(ctx, line, cx, y, H_CENTER, V_CENTER, font, '#000');
+      y += lineH;
+    }
+  }
+  const lab = ct.def.label(attrs, undefined);
+  if (lab) drawLabelLayout(ctx, lab);
+  drawPortDots(ctx, ct, env);
+}
+
+function paintTextLabel(ctx: Ctx, comp: ComponentData, ct: CompTopo, env: PaintEnv, ghost: boolean, ghostColor: string): void {
+  void env;
+  const attrs = comp.attrs;
+  const text = attrStr(attrs, 'text', '');
+  const bds = ct.def.bounds(attrs);
+  if (ghost) {
+    ctx.strokeStyle = ghostColor;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bds.x, bds.y, bds.w, Math.max(1, bds.h));
+    return;
+  }
+  if (!text) return;
+  const font = attrStr(attrs, 'font', DEFAULT_FONT) || DEFAULT_FONT;
+  const css = cssForFont(font);
+  const fm = metricsOf(ctx, css);
+  const lineH = fm.asc + fm.desc;
+  const halignStr = attrStr(attrs, 'halign', 'center');
+  const halign = halignStr === 'start' ? H_LEFT : halignStr === 'end' ? H_RIGHT : H_CENTER;
+  const valign = attrStr(attrs, 'valign', 'base');
+  const lines = text.split('\n');
+  let y = 0;
+  if (valign === 'top') y = fm.asc;
+  else if (valign === 'bottom') y = -(lines.length - 1) * lineH;
+  else if (valign === 'center') y = -Math.trunc(((lines.length - 1) * lineH) / 2) + Math.trunc(fm.asc / 2);
+  else y = 0;
+  for (const line of lines) {
+    drawTextRaw(ctx, line, 0, y, halign, V_BASELINE, font, '#000');
+    y += lineH;
+  }
+  void ct;
+}
+
 /** Dispatch for Milestone 2 component painters. */
 function paintM2Component(
   ctx: Ctx, comp: ComponentData, ct: CompTopo, env: PaintEnv, ghost: boolean, ghostColor: string,
@@ -2629,6 +2843,8 @@ function paintM2Component(
     case 'hex-digit': paintSevenBase(ctx, comp, ct, env, ghost, ghostColor); break;
     case 'dot-matrix': paintDotMatrix(ctx, comp, ct, env, ghost, ghostColor); break;
     case 'tty': paintTty(ctx, comp, ct, env, ghost, ghostColor); break;
+    case 'subcircuit': paintSubcircuit(ctx, comp, ct, env, ghost, ghostColor); break;
+    case 'textlabel': paintTextLabel(ctx, comp, ct, env, ghost, ghostColor); break;
     default: break;
   }
 }

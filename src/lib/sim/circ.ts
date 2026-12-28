@@ -37,6 +37,10 @@ import {
   getCompDef,
   getCompDefOf,
   LIB_DESCS,
+  LIB_SUBCIRCUIT,
+  parseAppearanceSpec,
+  refreshSubcircuitComp,
+  type AppearanceSpec,
   type AttrDef,
   type CompDef,
 } from './library';
@@ -424,7 +428,14 @@ function parseComponentNode(
     }
   }
 
-  return { id: newId('c'), lib: def.lib, name: def.name, x: loc.x, y: loc.y, attrs };
+  return {
+    id: newId('c'),
+    lib: def.lib,
+    name: lib === LIB_SUBCIRCUIT ? name : def.name,
+    x: loc.x,
+    y: loc.y,
+    attrs,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -466,8 +477,15 @@ export function parseCirc(xmlText: string): CircLoadResult {
     const idx = parseInt(child.attrs.name ?? '', 10);
     if (!Number.isFinite(idx)) continue;
     const desc = (child.attrs.desc ?? '').trim();
-    const our = (LIB_DESCS as readonly string[]).indexOf(desc);
-    libMap.set(idx, our);
+    const builtinIdx = (LIB_DESCS as readonly string[]).indexOf(desc);
+    // Plain (non-#) descriptions are subcircuit libraries named by circuit.
+    const isSubDesc =
+      desc.length > 0 &&
+      !desc.startsWith('#') &&
+      !desc.includes(':') &&
+      !desc.includes('/') &&
+      !desc.includes('\\');
+    libMap.set(idx, builtinIdx >= 0 ? builtinIdx : isSubDesc ? LIB_SUBCIRCUIT : -1);
   }
 
   for (const child of childNodes(projectNode)) {
@@ -492,6 +510,11 @@ export function parseCirc(xmlText: string): CircLoadResult {
     // mappings / toolbar / future elements are safely ignored.
   }
 
+  // Resolve subcircuit instance interfaces now that all circuits are known.
+  for (const circuit of project.circuits) {
+    for (const comp of circuit.comps) refreshSubcircuitComp(comp, project);
+  }
+
   if (project.circuits.length === 0) {
     project.circuits.push({ name: project.main || 'main', wires: [], comps: [] });
   }
@@ -506,6 +529,190 @@ export function parseCirc(xmlText: string): CircLoadResult {
     warnList.push(`${count}× unsupported component ${key}`);
   }
   return { project: cloneProject(project), warnings: warnList, skipped };
+}
+
+// ---------------------------------------------------------------------------
+// Circuit appearance (<appear>) parsing / generation
+// ---------------------------------------------------------------------------
+
+function xmlLines(node: XmlNode, depth: number): string[] {
+  const ind = '  '.repeat(depth);
+  const attrs = Object.entries(node.attrs)
+    .map(([k, v]) => ` ${k}="${escAttr(v)}"`)
+    .join('');
+  const hasElement = node.children.some((c) => typeof c !== 'string');
+  if (!hasElement) {
+    const text = nodeText(node);
+    if (!text) return [`${ind}<${node.name}${attrs}/>`];
+    return [`${ind}<${node.name}${attrs}>${escText(text)}</${node.name}>`];
+  }
+  const lines = [`${ind}<${node.name}${attrs}>`];
+  for (const c of node.children) {
+    if (typeof c === 'string') {
+      if (c.trim()) lines.push(`${'  '.repeat(depth + 1)}${escText(c.trim())}`);
+    } else {
+      lines.push(...xmlLines(c, depth + 1));
+    }
+  }
+  lines.push(`${ind}</${node.name}>`);
+  return lines;
+}
+
+function svgNum(node: XmlNode, key: string, fallback = 0): number {
+  const n = Number(node.attrs[key]);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/** Shift every coordinate pair in an SVG path `d` by (dx,dy). */
+function shiftPathD(d: string, dx: number, dy: number): string {
+  let parity = 0;
+  return d.replace(/-?\d+(?:\.\d+)?/g, (m) => {
+    const v = Number(m) + (parity++ % 2 === 0 ? dx : dy);
+    return Number.isInteger(v) ? `${v}` : `${Math.round(v * 10) / 10}`;
+  });
+}
+
+function parsePoints(text: string, ax: number, ay: number): [number, number][] {
+  const nums = text.match(/-?\d+(?:\.\d+)?/g) ?? [];
+  const pts: [number, number][] = [];
+  for (let i = 0; i + 1 < nums.length; i += 2) {
+    pts.push([Number(nums[i]) - ax, Number(nums[i + 1]) - ay]);
+  }
+  return pts;
+}
+
+/** Parse an <appear> element into an AppearanceSpec (anchor-relative). */
+function appearanceSpecFromXml(node: XmlNode): AppearanceSpec | null {
+  let ax = 100;
+  let ay = 100;
+  let facing: Direction = 'east';
+  for (const el of childNodes(node)) {
+    if (el.name === 'circ-origin') {
+      ax = svgNum(el, 'x') + svgNum(el, 'width', 6) / 2;
+      ay = svgNum(el, 'y') + svgNum(el, 'height', 6) / 2;
+      facing = dirFromString(el.attrs.facing, 'east');
+    }
+  }
+  const shapes: AppearanceSpec['shapes'] = [];
+  for (const el of childNodes(node)) {
+    const stroke = el.attrs.stroke;
+    const fill = el.attrs.fill;
+    const sw = el.attrs['stroke-width'] ? Number(el.attrs['stroke-width']) : undefined;
+    switch (el.name) {
+      case 'circ-origin':
+        break;
+      case 'circ-port':
+        shapes.push({
+          type: 'port',
+          x: svgNum(el, 'x') + svgNum(el, 'width', 8) / 2 - ax,
+          y: svgNum(el, 'y') + svgNum(el, 'height', 8) / 2 - ay,
+          w: svgNum(el, 'width', 8),
+          h: svgNum(el, 'height', 8),
+          pinLoc: (el.attrs.pin ?? '').trim(),
+        });
+        break;
+      case 'rect':
+        shapes.push({
+          type: 'rect', x: svgNum(el, 'x') - ax, y: svgNum(el, 'y') - ay,
+          w: svgNum(el, 'width'), h: svgNum(el, 'height'), stroke, fill, sw,
+        });
+        break;
+      case 'ellipse':
+        shapes.push({
+          type: 'oval', x: svgNum(el, 'x') - ax, y: svgNum(el, 'y') - ay,
+          w: svgNum(el, 'width'), h: svgNum(el, 'height'), stroke, fill, sw,
+        });
+        break;
+      case 'line':
+        shapes.push({
+          type: 'line', x: svgNum(el, 'x1') - ax, y: svgNum(el, 'y1') - ay, w: 0, h: 0,
+          points: [
+            [svgNum(el, 'x1') - ax, svgNum(el, 'y1') - ay],
+            [svgNum(el, 'x2') - ax, svgNum(el, 'y2') - ay],
+          ],
+          stroke, fill, sw,
+        });
+        break;
+      case 'polygon':
+      case 'polyline':
+        shapes.push({
+          type: 'poly', x: 0, y: 0, w: 0, h: 0,
+          points: parsePoints(el.attrs.points ?? '', ax, ay), stroke, fill, sw,
+        });
+        break;
+      case 'path':
+        shapes.push({
+          type: 'path', x: 0, y: 0, w: 0, h: 0,
+          d: shiftPathD(el.attrs.d ?? '', -ax, -ay), stroke, fill, sw,
+        });
+        break;
+      case 'text':
+        shapes.push({
+          type: 'text', x: svgNum(el, 'x') - ax, y: svgNum(el, 'y') - ay, w: 0, h: 0,
+          text: nodeText(el).trim(),
+          fontSize: svgNum(el, 'font-size', 10) || 10,
+          fontFamily: el.attrs['font-family'],
+          textAnchor: el.attrs['text-anchor'] ?? 'start',
+        });
+        break;
+      default:
+        break;
+    }
+  }
+  if (shapes.length === 0) return null;
+  return { facing, shapes };
+}
+
+function fmtNum(n: number): string {
+  return Number.isInteger(n) ? `${n}` : `${Math.round(n * 10) / 10}`;
+}
+
+/** Generate <appear> XML lines from a spec (anchor centered at 100,100). */
+function appearanceSpecToXmlLines(spec: AppearanceSpec): string[] {
+  const ind = '    ';
+  const ind2 = '      ';
+  const lines: string[] = [`${ind}<appear>`];
+  lines.push(`${ind2}<circ-origin facing="${spec.facing}" height="6" width="6" x="97" y="97"/>`);
+  const paintAttrs = (s: AppearanceSpec['shapes'][number]): string => {
+    const parts: string[] = [];
+    if (s.fill) parts.push(`fill="${escAttr(s.fill)}"`);
+    if (s.stroke) parts.push(`stroke="${escAttr(s.stroke)}"`);
+    if (s.sw) parts.push(`stroke-width="${fmtNum(s.sw)}"`);
+    return parts.length ? ` ${parts.join(' ')}` : '';
+  };
+  for (const s of spec.shapes) {
+    switch (s.type) {
+      case 'rect':
+        lines.push(`${ind2}<rect${paintAttrs(s)} height="${fmtNum(s.h)}" width="${fmtNum(s.w)}" x="${fmtNum(s.x + 100)}" y="${fmtNum(s.y + 100)}"/>`);
+        break;
+      case 'oval':
+        lines.push(`${ind2}<ellipse${paintAttrs(s)} height="${fmtNum(s.h)}" width="${fmtNum(s.w)}" x="${fmtNum(s.x + 100)}" y="${fmtNum(s.y + 100)}"/>`);
+        break;
+      case 'line': {
+        const p = s.points ?? [[s.x, s.y], [s.x + s.w, s.y + s.h]];
+        lines.push(`${ind2}<line${paintAttrs(s)} x1="${fmtNum((p[0]?.[0] ?? 0) + 100)}" y1="${fmtNum((p[0]?.[1] ?? 0) + 100)}" x2="${fmtNum((p[1]?.[0] ?? 0) + 100)}" y2="${fmtNum((p[1]?.[1] ?? 0) + 100)}"/>`);
+        break;
+      }
+      case 'poly': {
+        const pts = (s.points ?? []).map(([x, y]) => `${fmtNum(x + 100)},${fmtNum(y + 100)}`).join(' ');
+        lines.push(`${ind2}<polygon${paintAttrs(s)} points="${pts}"/>`);
+        break;
+      }
+      case 'path':
+        lines.push(`${ind2}<path d="${escAttr(shiftPathD(s.d ?? '', 100, 100))}"${paintAttrs(s)}/>`);
+        break;
+      case 'text':
+        lines.push(
+          `${ind2}<text${s.fontFamily ? ` font-family="${escAttr(s.fontFamily)}"` : ''} font-size="${fmtNum(s.fontSize ?? 10)}" text-anchor="${escAttr(s.textAnchor ?? 'start')}" x="${fmtNum(s.x + 100)}" y="${fmtNum(s.y + 100)}">${escText(s.text ?? '')}</text>`,
+        );
+        break;
+      case 'port':
+        lines.push(`${ind2}<circ-port height="8" pin="${escAttr(s.pinLoc ?? '')}" width="8" x="${fmtNum(s.x + 100 - 4)}" y="${fmtNum(s.y + 100 - 4)}"/>`);
+        break;
+    }
+  }
+  lines.push(`${ind}</appear>`);
+  return lines;
 }
 
 function parseCircuitNode(
@@ -523,6 +730,13 @@ function parseCircuitNode(
     if (child.name === 'a') {
       const a = readAttrNode(child);
       if (a && a.name !== 'circuit') circuit.attrs![a.name] = a.raw;
+      continue;
+    }
+    if (child.name === 'appear') {
+      if (!circuit.attrs) circuit.attrs = {};
+      circuit.attrs.__appearRaw = xmlLines(child, 2).join('\n');
+      const spec = appearanceSpecFromXml(child);
+      if (spec) circuit.attrs.__appearance = JSON.stringify(spec);
       continue;
     }
     if (child.name === 'wire') {
@@ -612,7 +826,7 @@ function componentAttrElements(comp: ComponentData): { name: string; value: stri
   return out;
 }
 
-function emitCircuit(out: string[], circuit: CircuitData): void {
+function emitCircuit(out: string[], circuit: CircuitData, subLibIndex: Map<string, number>): void {
   out.push(`  <circuit name="${escAttr(circuit.name)}">`);
   // Circuit-level attributes, matching Logisim's Circuit.save set.
   const attrs: Record<string, string> = {};
@@ -627,7 +841,16 @@ function emitCircuit(out: string[], circuit: CircuitData): void {
   out.push(formatAttrElement('    ', 'clabelfont', attrs.clabelfont ?? DEFAULT_FONT));
   for (const [k, v] of Object.entries(attrs)) {
     if (k === 'circuit' || k === 'clabel' || k === 'clabelup' || k === 'clabelfont') continue;
+    if (k === '__appearance' || k === '__appearRaw') continue;
     out.push(formatAttrElement('    ', k, v));
+  }
+  // Circuit appearance: generated from the custom spec when edited, otherwise
+  // the original <appear> XML is preserved verbatim.
+  const appearSpec = parseAppearanceSpec(attrs.__appearance);
+  if (appearSpec && appearSpec.shapes.length > 0) {
+    out.push(...appearanceSpecToXmlLines(appearSpec));
+  } else if (typeof attrs.__appearRaw === 'string' && attrs.__appearRaw) {
+    out.push(...attrs.__appearRaw.split('\n'));
   }
 
   // Wires are normalized so files open cleanly in real Logisim as well.
@@ -644,7 +867,8 @@ function emitCircuit(out: string[], circuit: CircuitData): void {
 
   for (const comp of comps) {
     const attrEls = componentAttrElements(comp);
-    const open = `    <comp lib="${comp.lib}" loc="${formatLoc(comp.x, comp.y)}" name="${escAttr(comp.name)}"`;
+    const fileLib = comp.lib === LIB_SUBCIRCUIT ? (subLibIndex.get(comp.name) ?? LIB_SUBCIRCUIT) : comp.lib;
+    const open = `    <comp lib="${fileLib}" loc="${formatLoc(comp.x, comp.y)}" name="${escAttr(comp.name)}"`;
     if (attrEls.length === 0) {
       out.push(`${open}/>`);
     } else {
@@ -664,6 +888,18 @@ export function serializeCirc(project: ProjectData): string {
   out.push('This file is intended to be loaded by Logisim (http://www.cburch.com/logisim/).');
   for (let i = 0; i < LIB_DESCS.length; i++) {
     out.push(`  <lib desc="${escAttr(LIB_DESCS[i])}" name="${i}"/>`);
+  }
+  // Subcircuit libraries actually referenced by instances, in first-use order.
+  const subLibIndex = new Map<string, number>();
+  for (const circuit of project.circuits) {
+    for (const comp of circuit.comps) {
+      if (comp.lib === LIB_SUBCIRCUIT && !subLibIndex.has(comp.name)) {
+        subLibIndex.set(comp.name, LIB_SUBCIRCUIT + subLibIndex.size);
+      }
+    }
+  }
+  for (const [name, idx] of subLibIndex) {
+    out.push(`  <lib desc="${escAttr(name)}" name="${idx}"/>`);
   }
   out.push(`  <main name="${escAttr(project.main)}"/>`);
 
@@ -706,7 +942,7 @@ export function serializeCirc(project: ProjectData): string {
   out.push('    <tool lib="1" name="OR Gate"/>');
   out.push('  </toolbar>');
 
-  for (const circuit of project.circuits) emitCircuit(out, circuit);
+  for (const circuit of project.circuits) emitCircuit(out, circuit, subLibIndex);
   out.push('</project>');
   out.push('');
   return out.join('\n');

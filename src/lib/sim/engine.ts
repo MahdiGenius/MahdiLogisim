@@ -43,6 +43,7 @@ import {
   repairBuffer,
   shifterDistanceBits,
   splitterInfo,
+  subcircuitPortList,
   widthOf,
   type CompDef,
   type PortDef,
@@ -60,6 +61,7 @@ import {
   type AttrValue,
   type CircuitData,
   type ComponentData,
+  type ProjectData,
   type WireData,
 } from './model';
 import {
@@ -126,6 +128,10 @@ export interface CompMemory {
   segSummary?: number;
   // Shift-register poker stage
   pokeStage?: number;
+  // Subcircuit instance: persistent memory of the nested circuit state
+  subMemory?: SimMemory;
+  /** transient: nested circuit currently has a pending clock edge */
+  subPending?: boolean;
 }
 
 export interface SimMemory {
@@ -543,6 +549,11 @@ interface EvalHelpers {
   prevClocks: Map<string, Value>;
   /** components whose edge was already applied during this run */
   committed: Set<string>;
+  /** whole project for subcircuit resolution (null outside the app) */
+  project: ProjectData | null;
+  options: Record<string, string>;
+  depth: number;
+  topoCache: Map<string, Topology>;
 }
 
 /** ClockState.updateClock edge test (old clock is the committed previous value). */
@@ -1715,6 +1726,62 @@ function evaluateComponents(
         }
         break;
       }
+      case 'subcircuit': {
+        // SubcircuitFactory.propagate: drive the nested circuit's input pins
+        // from the instance ports, run it, and export its output pins.
+        const portList = subcircuitPortList(attrs);
+        const child = helpers.project?.circuits.find((c) => c.name === ct.comp.name);
+        if (!child || helpers.depth >= 16) {
+          for (let i = 0; i < portList.length; i++) {
+            if (portList[i].pin.output) drives[i] = Value.createUnknown(portList[i].pin.width);
+          }
+          break;
+        }
+        if (!m.subMemory) {
+          m.subMemory = newMemory();
+          m.subMemory.ticks = memory.ticks ?? 0;
+        }
+        const subMemory = m.subMemory;
+        let childTopo = helpers.topoCache.get(child.name);
+        if (!childTopo) {
+          childTopo = buildTopology(child);
+          helpers.topoCache.set(child.name, childTopo);
+        }
+        const pinByLoc = new Map(child.comps.map((c) => [`${c.x},${c.y}`, c]));
+        for (let i = 0; i < portList.length; i++) {
+          const p = portList[i];
+          if (p.pin.output) continue;
+          const childPin = pinByLoc.get(p.pin.pinLoc);
+          if (!childPin) continue;
+          let v = netVal(i);
+          if (v.width === 0) v = Value.createUnknown(p.pin.width);
+          else if (v.width !== p.pin.width) v = v.extendWidth(p.pin.width, Value.UNKNOWN);
+          let cm = subMemory.comps[childPin.id];
+          if (!cm) {
+            cm = {};
+            subMemory.comps[childPin.id] = cm;
+          }
+          cm.intended = v;
+          cm.found = v;
+        }
+        const childState = runSimulation(
+          childTopo, subMemory, helpers.options, helpers.project, helpers.depth + 1, helpers.topoCache,
+          helpers.edgeArmed,
+        );
+        m.subPending = childNeedsCommit(childTopo, childState.values, subMemory);
+        for (let i = 0; i < portList.length; i++) {
+          const p = portList[i];
+          if (!p.pin.output) continue;
+          const childPin = pinByLoc.get(p.pin.pinLoc);
+          let val = childPin
+            ? (subMemory.comps[childPin.id]?.found ?? subMemory.comps[childPin.id]?.intended)
+            : undefined;
+          if (!val || val.width === 0) val = Value.createUnknown(p.pin.width);
+          else if (val.width !== p.pin.width) val = val.extendWidth(p.pin.width, Value.UNKNOWN);
+          drives[i] = val;
+        }
+        break;
+      }
       default:
         break;
     }
@@ -1839,10 +1906,51 @@ function seqClockPort(ct: CompTopo): number {
   }
 }
 
-function hasPendingEdge(
-  topo: Topology, netValues: Value[], prevClocks: Map<string, Value>, committed: Set<string>,
-): boolean {
+/** Snapshot of committed clock inputs for every edge-triggered comp. */
+function snapshotClocks(topo: Topology, memory: SimMemory): Map<string, Value> {
+  const prevClocks = new Map<string, Value>();
   for (const ct of topo.comps) {
+    if (seqClockPort(ct) < 0) continue;
+    const m = memory.comps[ct.comp.id];
+    if (ct.def.kind === 'keyboard') prevClocks.set(ct.comp.id, m?.kbdLastClock ?? Value.UNKNOWN);
+    else if (ct.def.kind === 'tty') prevClocks.set(ct.comp.id, m?.ttyLastClock ?? Value.UNKNOWN);
+    else prevClocks.set(ct.comp.id, m?.seqClock ?? Value.FALSE);
+  }
+  return prevClocks;
+}
+
+/**
+ * Whether a nested circuit needs an armed commit pass: any of its sequential
+ * clocks moved since the committed snapshot (a rising/falling edge, or a
+ * level change that must be stored so the next edge is detected correctly).
+ */
+function childNeedsCommit(topo: Topology, netValues: Value[], memory: SimMemory): boolean {
+  const prev = snapshotClocks(topo, memory);
+  for (const ct of topo.comps) {
+    if (ct.def.kind === 'subcircuit' && memory.comps[ct.comp.id]?.subPending) return true;
+    const portIdx = seqClockPort(ct);
+    if (portIdx < 0) continue;
+    const port = ct.ports[portIdx];
+    if (!port) continue;
+    const cur = netValues[port.net] ?? Value.NIL;
+    const init = ct.def.kind === 'keyboard' || ct.def.kind === 'tty' ? Value.UNKNOWN : Value.FALSE;
+    const old = prev.get(ct.comp.id) ?? init;
+    if (!cur.equals(old)) return true;
+  }
+  return false;
+}
+
+function hasPendingEdge(
+  topo: Topology,
+  netValues: Value[],
+  prevClocks: Map<string, Value>,
+  committed: Set<string>,
+  project: ProjectData | null = null,
+  memory: SimMemory | null = null,
+): boolean {
+  void project;
+  for (const ct of topo.comps) {
+    if (ct.def.kind === 'subcircuit' && memory?.comps[ct.comp.id]?.subPending) return true;
     const portIdx = seqClockPort(ct);
     if (portIdx < 0) continue;
     if (committed.has(ct.comp.id)) continue;
@@ -1862,6 +1970,10 @@ export function runSimulation(
   topo: Topology,
   memory: SimMemory,
   options: Record<string, string>,
+  project: ProjectData | null = null,
+  depth = 0,
+  topoCache: Map<string, Topology> = new Map(),
+  armEdges = true,
 ): SimState {
   const gateError = (options.gateUndefined ?? 'ignore') === 'error';
   // Snapshot committed clock inputs from the previous run; edges are detected
@@ -1877,8 +1989,12 @@ export function runSimulation(
     else prevClocks.set(ct.comp.id, m?.seqClock ?? Value.FALSE);
   }
   const committed = new Set<string>();
-  const holdHelpers: EvalHelpers = { memory, gateError, edgeArmed: false, prevClocks, committed };
-  const commitHelpers: EvalHelpers = { memory, gateError, edgeArmed: true, prevClocks, committed };
+  const holdHelpers: EvalHelpers = {
+    memory, gateError, edgeArmed: false, prevClocks, committed, project, options, depth, topoCache,
+  };
+  const commitHelpers: EvalHelpers = {
+    memory, gateError, edgeArmed: true, prevClocks, committed, project, options, depth, topoCache,
+  };
   let netValues: Value[] = topo.nets.map((n) =>
     n.hasThreads ? Value.createUnknown(n.width) : Value.NIL,
   );
@@ -1934,7 +2050,8 @@ export function runSimulation(
       oscillating = true;
       break;
     }
-    if (!hasPendingEdge(topo, netValues, prevClocks, committed)) break;
+    if (!armEdges) break;
+    if (!hasPendingEdge(topo, netValues, prevClocks, committed, project, memory)) break;
     // Commit pass: apply each pending clock edge exactly once against the
     // converged inputs, advancing every sequential component's stored clock.
     drive = evaluateComponents(topo, netValues, commitHelpers);
@@ -1949,8 +2066,10 @@ export function runSimulation(
     if (phase === 63) oscillating = true;
   }
 
-  // Advance stored clocks to the final converged inputs.
-  for (const ct of topo.comps) {
+  // Advance stored clocks to the final converged inputs. Hold-only runs
+  // (nested subcircuit evaluation during a parent hold phase) must not move
+  // the committed clocks — that would consume edges with garbage inputs.
+  if (armEdges) for (const ct of topo.comps) {
     const portIdx = seqClockPort(ct);
     if (portIdx < 0) continue;
     const port = ct.ports[portIdx];
@@ -1966,10 +2085,18 @@ export function runSimulation(
 }
 
 /** Advance all clocks by one tick (updates memory.ticks and clock state). */
-export function advanceTick(topo: Topology, memory: SimMemory): boolean {
+export function advanceTick(topo: Topology, memory: SimMemory, project: ProjectData | null = null): boolean {
   memory.ticks = (memory.ticks ?? 0) + 1;
   let changed = topo.comps.some((ct) => ct.def.kind === 'dot-matrix');
   for (const ct of topo.comps) {
+    if (ct.def.kind === 'subcircuit' && project) {
+      const child = project.circuits.find((c) => c.name === ct.comp.name);
+      const sub = memory.comps[ct.comp.id]?.subMemory;
+      if (child && sub) {
+        if (advanceTick(buildTopology(child), sub, project)) changed = true;
+      }
+      continue;
+    }
     if (ct.def.kind !== 'clock') continue;
     const attrs = ct.comp.attrs;
     const high = Math.max(1, attrNum(attrs, 'highDuration', 1));
@@ -1986,6 +2113,118 @@ export function advanceTick(topo: Topology, memory: SimMemory): boolean {
     }
   }
   return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Circuit analysis (Simulate > Analyze Circuit): truth table + expressions.
+// Sequential state is reset for every row, mirroring Logisim's combinational
+// analysis assumption.
+// ---------------------------------------------------------------------------
+
+export interface AnalyzePin {
+  compId: string;
+  label: string;
+  width: number;
+}
+
+export interface AnalyzeResult {
+  inputs: AnalyzePin[];
+  outputs: AnalyzePin[];
+  rows: { inputs: number[]; outputs: (number | null)[] }[];
+  expressions: { label: string; expr: string }[];
+  error?: string;
+}
+
+export function analyzeCircuit(
+  project: ProjectData,
+  circuitName: string,
+  options: Record<string, string>,
+): AnalyzeResult {
+  const circuit = project.circuits.find((c) => c.name === circuitName);
+  const empty: AnalyzeResult = { inputs: [], outputs: [], rows: [], expressions: [] };
+  if (!circuit) return { ...empty, error: 'Circuit not found.' };
+  const pinComps = (output: boolean): ComponentData[] =>
+    circuit.comps.filter(
+      (c) => c.lib === 0 && c.name === 'Pin' && attrBool(c.attrs, 'output', false) === output,
+    );
+  const pinLabel = (c: ComponentData, fallback: string): string => {
+    const l = attrStr(c.attrs, 'label', '').trim();
+    return l || fallback;
+  };
+  const inComps = pinComps(false);
+  const outComps = pinComps(true);
+  if (outComps.length === 0) return { ...empty, error: 'This circuit has no output pins to analyze.' };
+  const inputs: AnalyzePin[] = inComps.map((c, i) => ({
+    compId: c.id, label: pinLabel(c, `in${i + 1}`), width: widthOf(c.attrs),
+  }));
+  const outputs: AnalyzePin[] = outComps.map((c, i) => ({
+    compId: c.id, label: pinLabel(c, `out${i + 1}`), width: widthOf(c.attrs),
+  }));
+  const totalBits = inputs.reduce((a, p) => a + p.width, 0);
+  if (totalBits > 12) {
+    return {
+      inputs, outputs, rows: [], expressions: [],
+      error: `Too many input bits (${totalBits}) to enumerate — Analyze Circuit supports at most 12.`,
+    };
+  }
+  const offsets: number[] = [];
+  {
+    let acc = 0;
+    for (const p of inputs) { offsets.push(acc); acc += p.width; }
+  }
+  const topo = buildTopology(circuit);
+  const rows: AnalyzeResult['rows'] = [];
+  const rowCount = 1 << totalBits;
+  for (let r = 0; r < rowCount; r++) {
+    const memory = newMemory();
+    const inVals: number[] = [];
+    inputs.forEach((p, i) => {
+      const chunk = totalBits === 0 ? 0 : Math.floor(r / 2 ** offsets[i]) % 2 ** p.width;
+      inVals.push(chunk);
+      memory.comps[p.compId] = {
+        intended: Value.createKnown(p.width, chunk),
+        found: Value.createKnown(p.width, chunk),
+      };
+    });
+    runSimulation(topo, memory, options, project);
+    const outVals = outputs.map((p) => {
+      const m = memory.comps[p.compId];
+      const v = m?.found ?? m?.intended;
+      if (!v || v.width === 0) return null;
+      const n = v.toIntValue();
+      return n < 0 ? null : n;
+    });
+    rows.push({ inputs: inVals, outputs: outVals });
+  }
+  // Sum-of-products expressions (unminimized) per output bit.
+  const varName = (pin: AnalyzePin, bit: number): string => {
+    const base = pin.label.replace(/\s+/g, '_');
+    return pin.width > 1 ? `${base}[${bit}]` : base;
+  };
+  const expressions: { label: string; expr: string }[] = [];
+  outputs.forEach((p, oi) => {
+    for (let b = 0; b < p.width; b++) {
+      const terms: string[] = [];
+      rows.forEach((row, r) => {
+        const v = row.outputs[oi];
+        if (v === null || ((v >> b) & 1) === 0) return;
+        const parts: string[] = [];
+        inputs.forEach((ip, ii) => {
+          for (let ib = 0; ib < ip.width; ib++) {
+            const bitVal = (row.inputs[ii] >> ib) & 1;
+            parts.push(bitVal === 1 ? varName(ip, ib) : `~${varName(ip, ib)}`);
+          }
+        });
+        terms.push(parts.length > 1 ? `(${parts.join(' & ')})` : parts.join(' & '));
+        void r;
+      });
+      const expr = terms.length === 0 ? '0'
+        : terms.length === rows.length ? '1'
+        : terms.join(' + ');
+      expressions.push({ label: varName(p, b), expr });
+    }
+  });
+  return { inputs, outputs, rows, expressions };
 }
 
 // ---------------------------------------------------------------------------

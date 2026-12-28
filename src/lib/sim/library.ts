@@ -19,12 +19,15 @@ import {
   intToBits,
   maskForWidth,
   rotateBounds,
+  rotatePoint,
   translateDir,
   type AttrValue,
   type Bounds,
+  type CircuitData,
   type ComponentData,
   type Direction,
   type Loc,
+  type ProjectData,
 } from './model';
 import { bounds as mkBounds, newId, oppositeDir, parseFont } from './model';
 import { defaultMemContents, formatMemContents, parseMemContents } from './mem';
@@ -95,7 +98,8 @@ export type ToolId =
   | 'seven-segment'
   | 'hex-digit'
   | 'dot-matrix'
-  | 'tty';
+  | 'tty'
+  | 'subcircuit';
 
 export const TOOL_TIPS: Record<ToolId, string> = {
   poke: 'Poke Tool — change values within circuit',
@@ -160,6 +164,7 @@ export const TOOL_TIPS: Record<ToolId, string> = {
   'hex-digit': 'Hex Digit Display',
   'dot-matrix': 'LED Matrix',
   tty: 'TTY',
+  subcircuit: 'Subcircuit',
 };
 
 /** Alignment constants from GraphicsUtil / TextField. */
@@ -180,6 +185,9 @@ export const LIB_PLEXERS = 2;
 export const LIB_ARITH = 3;
 export const LIB_MEMORY = 4;
 export const LIB_IO = 5;
+export const LIB_BASE = 6;
+/** Internal sentinel library index for subcircuit instances (target circuit in `name`). */
+export const LIB_SUBCIRCUIT = 7;
 
 // ---------------------------------------------------------------------------
 // Attribute / component definitions
@@ -283,7 +291,9 @@ export type CompKind =
   | 'seven-segment'
   | 'hex-digit'
   | 'dot-matrix'
-  | 'tty';
+  | 'tty'
+  | 'subcircuit'
+  | 'textlabel';
 
 export interface GateMeta {
   type: 'and' | 'or' | 'nand' | 'nor' | 'xor' | 'xnor' | 'odd' | 'even';
@@ -2936,6 +2946,405 @@ function makeTtyDef(): CompDef {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 3: subcircuits, appearances and text labels.
+// A subcircuit instance is a component with lib = LIB_SUBCIRCUIT and
+// name = target circuit name. Its interface (pins + appearance) is cached in
+// hidden attrs (__subPins / __appear / __subLabel…) refreshed from the target
+// circuit whenever the project changes, so ports/bounds work without needing
+// project context in geometry helpers.
+// ---------------------------------------------------------------------------
+
+export interface SubPinSpec {
+  /** "x,y" location of the Pin component inside the target circuit */
+  pinLoc: string;
+  width: number;
+  /** true for output pins (instance exports), false for inputs */
+  output: boolean;
+  label: string;
+  facing: Direction;
+}
+
+export interface AppearShape {
+  type: 'rect' | 'oval' | 'line' | 'poly' | 'path' | 'text' | 'port';
+  /** rect/oval: top-left + size; port/text/line-start: x,y anchor point */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  points?: [number, number][];
+  d?: string;
+  text?: string;
+  fontSize?: number;
+  fontFamily?: string;
+  textAnchor?: string;
+  /** for type 'port': "x,y" of the referenced Pin inside the subcircuit */
+  pinLoc?: string;
+  stroke?: string;
+  fill?: string;
+  sw?: number;
+}
+
+export interface AppearanceSpec {
+  facing: Direction;
+  shapes: AppearShape[];
+}
+
+/** Pins of a circuit that form its subcircuit interface, in circuit order. */
+export function interfacePinsOf(circuit: CircuitData): SubPinSpec[] {
+  const pins: SubPinSpec[] = [];
+  for (const comp of circuit.comps) {
+    if (comp.lib !== LIB_WIRING || comp.name !== 'Pin') continue;
+    pins.push({
+      pinLoc: `${comp.x},${comp.y}`,
+      width: widthOf(comp.attrs),
+      output: attrBool(comp.attrs, 'output', false),
+      label: attrStr(comp.attrs, 'label', ''),
+      facing: facingOf(comp.attrs),
+    });
+  }
+  return pins;
+}
+
+/** DefaultAppearance.build (circuit/appear/DefaultAppearance.java), anchor-relative. */
+export function defaultAppearanceSpec(pins: SubPinSpec[]): AppearanceSpec {
+  const edges: Record<Direction, SubPinSpec[]> = { west: [], east: [], north: [], south: [] };
+  for (const pin of pins) edges[oppositeDir(pin.facing)].push(pin);
+  const byY = (a: SubPinSpec, b: SubPinSpec) => {
+    const [ax, ay] = a.pinLoc.split(',').map(Number);
+    const [bx, by] = b.pinLoc.split(',').map(Number);
+    return ay !== by ? ay - by : ax - bx;
+  };
+  const byX = (a: SubPinSpec, b: SubPinSpec) => {
+    const [ax, ay] = a.pinLoc.split(',').map(Number);
+    const [bx, by] = b.pinLoc.split(',').map(Number);
+    return ax !== bx ? ax - bx : ay - by;
+  };
+  edges.west.sort(byY);
+  edges.east.sort(byY);
+  edges.north.sort(byX);
+  edges.south.sort(byX);
+
+  const numNorth = edges.north.length;
+  const numSouth = edges.south.length;
+  const numEast = edges.east.length;
+  const numWest = edges.west.length;
+  const maxVert = Math.max(numNorth, numSouth);
+  const maxHorz = Math.max(numEast, numWest);
+
+  const dim = (maxThis: number, maxOthers: number): number => {
+    if (maxThis < 3) return 30;
+    if (maxOthers === 0) return 10 * maxThis;
+    return 10 * maxThis + 10;
+  };
+  const offset = (numFacing: number, numOpposite: number, maxOthers: number): number => {
+    const maxThis = Math.max(numFacing, numOpposite);
+    let maxOffs: number;
+    switch (maxThis) {
+      case 0:
+      case 1:
+        maxOffs = maxOthers === 0 ? 15 : 10;
+        break;
+      case 2:
+        maxOffs = 10;
+        break;
+      default:
+        maxOffs = maxOthers === 0 ? 5 : 10;
+    }
+    return maxOffs + 10 * Math.floor((maxThis - numFacing) / 2);
+  };
+
+  const offsNorth = offset(numNorth, numSouth, maxHorz);
+  const offsSouth = offset(numSouth, numNorth, maxHorz);
+  const offsEast = offset(numEast, numWest, maxVert);
+  const offsWest = offset(numWest, numEast, maxVert);
+  const width = dim(maxVert, maxHorz);
+  const height = dim(maxHorz, maxVert);
+
+  let ax = 0;
+  let ay = 0;
+  if (numEast > 0) { ax = width; ay = offsEast; }
+  else if (numNorth > 0) { ax = offsNorth; ay = 0; }
+  else if (numWest > 0) { ax = 0; ay = offsWest; }
+  else if (numSouth > 0) { ax = offsSouth; ay = height; }
+
+  const rx = 50 + (9 - ((ax + 9) % 10));
+  const ry = 50 + (9 - ((ay + 9) % 10));
+  const relX = (x: number) => x - (rx + ax);
+  const relY = (y: number) => y - (ry + ay);
+
+  const shapes: AppearShape[] = [];
+  const e0x = rx + Math.trunc((width - 8) / 2);
+  const e1x = rx + Math.trunc((width + 8) / 2);
+  const ctx2 = rx + Math.trunc(width / 2);
+  shapes.push({
+    type: 'path',
+    x: relX(e0x), y: relY(ry + 1), w: 0, h: 0,
+    d: `M${relX(e0x)},${relY(ry + 1)} Q${relX(ctx2)},${relY(ry + 11)} ${relX(e1x)},${relY(ry + 1)}`,
+    stroke: '#808080', fill: 'none', sw: 2,
+  });
+  shapes.push({
+    type: 'rect', x: relX(rx), y: relY(ry), w: width, h: height,
+    stroke: '#000000', fill: 'none', sw: 2,
+  });
+  const place = (list: SubPinSpec[], x: number, y: number, dx: number, dy: number) => {
+    for (const pin of list) {
+      shapes.push({ type: 'port', x: relX(x), y: relY(y), w: 8, h: 8, pinLoc: pin.pinLoc });
+      x += dx;
+      y += dy;
+    }
+  };
+  place(edges.west, rx, ry + offsWest, 0, 10);
+  place(edges.east, rx + width, ry + offsEast, 0, 10);
+  place(edges.north, rx + offsNorth, ry, 10, 0);
+  place(edges.south, rx + offsSouth, ry + height, 10, 0);
+  return { facing: 'east', shapes };
+}
+
+export function parseAppearanceSpec(text: unknown): AppearanceSpec | null {
+  if (typeof text !== 'string' || !text) return null;
+  try {
+    const v = JSON.parse(text) as AppearanceSpec;
+    if (!v || !Array.isArray(v.shapes)) return null;
+    return { facing: dirFromString(v.facing, 'east'), shapes: v.shapes };
+  } catch {
+    return null;
+  }
+}
+
+export function subPinsFromAttrs(attrs: Record<string, AttrValue>): SubPinSpec[] {
+  const raw = attrs.__subPins;
+  if (typeof raw !== 'string' || !raw) return [];
+  try {
+    const v = JSON.parse(raw) as SubPinSpec[];
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+export function appearanceFromAttrs(attrs: Record<string, AttrValue>): AppearanceSpec | null {
+  return parseAppearanceSpec(attrs.__appear);
+}
+
+/** The appearance actually used for an instance: custom spec or default from pins. */
+export function effectiveAppearance(attrs: Record<string, AttrValue>): AppearanceSpec {
+  return appearanceFromAttrs(attrs) ?? defaultAppearanceSpec(subPinsFromAttrs(attrs));
+}
+
+/** Bounds envelope (anchor-relative) of an appearance's shapes. */
+export function appearanceBounds(spec: AppearanceSpec): Bounds {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  const add = (x: number, y: number) => {
+    x0 = Math.min(x0, x);
+    y0 = Math.min(y0, y);
+    x1 = Math.max(x1, x);
+    y1 = Math.max(y1, y);
+  };
+  for (const s of spec.shapes) {
+    switch (s.type) {
+      case 'rect':
+      case 'oval':
+        add(Math.min(s.x, s.x + s.w), Math.min(s.y, s.y + s.h));
+        add(Math.max(s.x, s.x + s.w), Math.max(s.y, s.y + s.h));
+        break;
+      case 'port':
+        add(s.x - 4, s.y - 4);
+        add(s.x + 4, s.y + 4);
+        break;
+      case 'text': {
+        const fs = s.fontSize ?? 10;
+        const tw = (s.text ?? '').length * fs * 0.6;
+        const tx = s.textAnchor === 'end' ? s.x - tw : s.textAnchor === 'center' ? s.x - tw / 2 : s.x;
+        add(tx, s.y - fs);
+        add(tx + tw, s.y);
+        break;
+      }
+      case 'line':
+      case 'poly':
+        for (const p of s.points ?? []) add(p[0], p[1]);
+        add(s.x, s.y);
+        break;
+      case 'path': {
+        const nums = (s.d ?? '').match(/-?\d+(?:\.\d+)?/g) ?? [];
+        for (let i = 0; i + 1 < nums.length; i += 2) add(Number(nums[i]), Number(nums[i + 1]));
+        break;
+      }
+    }
+  }
+  if (!Number.isFinite(x0)) return mkBounds(-10, -10, 20, 20);
+  return mkBounds(Math.floor(x0), Math.floor(y0), Math.ceil(x1 - x0) || 1, Math.ceil(y1 - y0) || 1);
+}
+
+export interface SubPort {
+  pin: SubPinSpec;
+  dx: number;
+  dy: number;
+}
+
+/**
+ * Instance ports in port order: appearance port shapes sorted by location
+ * (Location TreeMap order), rotated from appearance facing to instance facing.
+ */
+export function subcircuitPortList(attrs: Record<string, AttrValue>): SubPort[] {
+  const pins = subPinsFromAttrs(attrs);
+  const byLoc = new Map(pins.map((p) => [p.pinLoc, p]));
+  const spec = effectiveAppearance(attrs);
+  const facing = facingOf(attrs);
+  const portShapes = spec.shapes
+    .filter((s) => s.type === 'port')
+    .slice()
+    .sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
+  const out: SubPort[] = [];
+  for (const s of portShapes) {
+    const pin = s.pinLoc ? byLoc.get(s.pinLoc) : undefined;
+    if (!pin) continue;
+    const rot = rotatePoint(s.x, s.y, spec.facing, facing);
+    out.push({ pin, dx: rot.x, dy: rot.y });
+  }
+  return out;
+}
+
+export function subcircuitBoundsOf(attrs: Record<string, AttrValue>): Bounds {
+  const spec = effectiveAppearance(attrs);
+  return rotateBounds(appearanceBounds(spec), spec.facing, facingOf(attrs), 0, 0);
+}
+
+function subcircuitLabelLayout(attrs: Record<string, AttrValue>): LabelLayout | null {
+  const text = attrStr(attrs, 'label', '');
+  if (!text) return null;
+  const bds = subcircuitBoundsOf(attrs);
+  const loc = dirFromString(attrStr(attrs, 'labelloc', 'north'), 'north');
+  const font = attrStr(attrs, 'labelfont', DEFAULT_FONT) || DEFAULT_FONT;
+  if (loc === 'east') {
+    return { text, x: bds.x + bds.w + 2, y: bds.y + Math.trunc(bds.h / 2), halign: H_LEFT, valign: V_CENTER, font, color: '#000000' };
+  }
+  if (loc === 'west') {
+    return { text, x: bds.x - 2, y: bds.y + Math.trunc(bds.h / 2), halign: H_RIGHT, valign: V_CENTER, font, color: '#000000' };
+  }
+  if (loc === 'south') {
+    return { text, x: bds.x + Math.trunc(bds.w / 2), y: bds.y + bds.h + 2, halign: H_CENTER, valign: V_TOP, font, color: '#000000' };
+  }
+  return { text, x: bds.x + Math.trunc(bds.w / 2), y: bds.y - 2, halign: H_CENTER, valign: V_BASELINE, font, color: '#000000' };
+}
+
+const SUBCIRCUIT_BASE_ATTRS: AttrDef[] = [
+  A_FACING,
+  A_LABEL,
+  { name: 'labelloc', label: 'Label Location', kind: 'direction', default: 'north' },
+  A_LABEL_FONT,
+];
+
+/** Shared dynamic definition for every subcircuit instance (ports from attrs). */
+export const SUBCIRCUIT_DEF: CompDef = {
+  lib: LIB_SUBCIRCUIT,
+  name: 'Subcircuit',
+  kind: 'subcircuit',
+  tool: 'subcircuit',
+  baseAttrs: SUBCIRCUIT_BASE_ATTRS,
+  defaults: { facing: 'east', label: '', labelloc: 'north', labelfont: DEFAULT_FONT },
+  getAttrs: () => SUBCIRCUIT_BASE_ATTRS,
+  bounds(attrs) { return subcircuitBoundsOf(attrs); },
+  ports(attrs) {
+    return subcircuitPortList(attrs).map((p, i) => ({
+      index: i,
+      dx: p.dx,
+      dy: p.dy,
+      width: p.pin.width,
+      kind: p.pin.output ? ('output' as const) : ('input' as const),
+    }));
+  },
+  label(attrs) { return subcircuitLabelLayout(attrs); },
+};
+
+/** Hidden attrs cached on an instance from its target circuit. */
+export function subcircuitInstanceAttrs(target: CircuitData): Record<string, AttrValue> {
+  const pins = interfacePinsOf(target);
+  let appear = '';
+  const custom = parseAppearanceSpec(target.attrs?.__appearance);
+  if (custom) {
+    const locs = new Set(pins.map((p) => p.pinLoc));
+    const spec: AppearanceSpec = {
+      facing: custom.facing,
+      shapes: custom.shapes.filter((s) => s.type !== 'port' || (s.pinLoc !== undefined && locs.has(s.pinLoc))),
+    };
+    appear = JSON.stringify(spec);
+  }
+  return {
+    __subPins: JSON.stringify(pins),
+    __appear: appear,
+    __subLabel: attrStr(target.attrs ?? {}, 'clabel', ''),
+    __subLabelUp: attrStr(target.attrs ?? {}, 'clabelup', 'east') || 'east',
+    __subLabelFont: attrStr(target.attrs ?? {}, 'clabelfont', DEFAULT_FONT) || DEFAULT_FONT,
+  };
+}
+
+/** Refresh an instance comp's cached interface from the project. Returns changed. */
+export function refreshSubcircuitComp(comp: ComponentData, project: ProjectData): boolean {
+  if (comp.lib !== LIB_SUBCIRCUIT) return false;
+  const target = project.circuits.find((c) => c.name === comp.name);
+  if (!target) return false;
+  const fresh = subcircuitInstanceAttrs(target);
+  let changed = false;
+  for (const [k, v] of Object.entries(fresh)) {
+    if (comp.attrs[k] !== v) {
+      comp.attrs[k] = v;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// --- Text labels --------------------------------------------------------------
+
+export function textLabelBounds(attrs: Record<string, AttrValue>): Bounds {
+  const text = attrStr(attrs, 'text', '');
+  const font = parseFont(attrStr(attrs, 'font', DEFAULT_FONT) || DEFAULT_FONT);
+  const lines = text.split('\n');
+  const maxLen = Math.max(1, ...lines.map((l) => l.length));
+  const w = Math.max(10, Math.ceil(maxLen * font.size * 0.6));
+  const h = Math.max(Math.round(font.size) + 4, lines.length * (Math.round(font.size) + 4));
+  const halign = attrStr(attrs, 'halign', 'center');
+  const valign = attrStr(attrs, 'valign', 'base');
+  const x = halign === 'start' ? 0 : halign === 'end' ? -w : -Math.trunc(w / 2);
+  let y: number;
+  if (valign === 'top') y = 0;
+  else if (valign === 'bottom') y = -h;
+  else if (valign === 'center') y = -Math.trunc(h / 2);
+  else y = -Math.round(font.size * 0.8);
+  return mkBounds(x, y, w, h);
+}
+
+function makeTextDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    { name: 'text', label: 'Text', kind: 'multiline', default: '' },
+    { name: 'font', label: 'Font', kind: 'font', default: DEFAULT_FONT },
+    {
+      name: 'halign', label: 'Horizontal Alignment', kind: 'option', default: 'center',
+      options: [opt('start', 'Left'), opt('center', 'Center'), opt('end', 'Right')],
+    },
+    {
+      name: 'valign', label: 'Vertical Alignment', kind: 'option', default: 'base',
+      options: [opt('top', 'Top'), opt('center', 'Center'), opt('base', 'Baseline'), opt('bottom', 'Bottom')],
+    },
+  ];
+  return {
+    lib: LIB_BASE,
+    name: 'Text',
+    kind: 'textlabel',
+    tool: 'text',
+    baseAttrs,
+    defaults: { text: '', font: DEFAULT_FONT, halign: 'center', valign: 'base' },
+    getAttrs: () => baseAttrs,
+    bounds: textLabelBounds,
+    ports: () => [],
+    label: () => null,
+  };
+}
+
 const ALL_DEFS: CompDef[] = [
   makePinDef(),
   makeProbeDef(),
@@ -2993,16 +3402,19 @@ const ALL_DEFS: CompDef[] = [
   makeHexDigitDef(),
   makeDotMatrixDef(),
   makeTtyDef(),
+  makeTextDef(),
 ];
 
 const DEF_MAP = new Map<string, CompDef>();
 for (const d of ALL_DEFS) DEF_MAP.set(`${d.lib}:${d.name}`, d);
 
 export function getCompDef(lib: number, name: string): CompDef | undefined {
+  if (lib === LIB_SUBCIRCUIT) return SUBCIRCUIT_DEF;
   return DEF_MAP.get(`${lib}:${name}`);
 }
 
 export function getCompDefOf(comp: ComponentData): CompDef | undefined {
+  if (comp.lib === LIB_SUBCIRCUIT) return SUBCIRCUIT_DEF;
   return DEF_MAP.get(`${comp.lib}:${comp.name}`);
 }
 

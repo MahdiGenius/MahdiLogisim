@@ -18,6 +18,8 @@ import {
   type WireData,
 } from './sim/model';
 import {
+  LIB_BASE,
+  LIB_SUBCIRCUIT,
   TOOL_PLACEMENTS,
   applyAttrEdit,
   attrDefOf,
@@ -28,8 +30,11 @@ import {
   memAddrBits,
   memDataBits,
   memDisplayColumns,
+  refreshSubcircuitComp,
+  subcircuitInstanceAttrs,
   toolForLibraryTool,
   widthOf,
+  type AppearanceSpec,
   type ToolId,
 } from './sim/library';
 import {
@@ -62,7 +67,7 @@ import {
 export type { ToolId };
 export type ExplorerView = 'toolbox' | 'simulation';
 export type EditorView = 'layout' | 'appearance';
-export type DialogId = 'about' | 'preferences' | 'saveAs' | null;
+export type DialogId = 'about' | 'preferences' | 'saveAs' | 'analyze' | null;
 
 export type TreeSelection =
   | { kind: 'project' }
@@ -144,6 +149,8 @@ export class AppState {
   tickFrequency = $state(1);
   /** Component retaining poke-keyboard focus (keyboard/register/RAM pokers). */
   pokeFocusId = $state<string | null>(null);
+  /** Circuit name pending placement as a subcircuit instance (Edit tool click). */
+  pendingSubcircuit = $state<string | null>(null);
   simMemory = $state.raw<SimMemory>(newMemory());
   simResult = $state.raw<SimState | null>(null);
   private memoryByCircuit = new Map<string, SimMemory>();
@@ -332,7 +339,7 @@ export class AppState {
     const circuit = this.currentCircuit;
     const topo = buildTopology(circuit);
     if (this.simEnabled) {
-      this.simResult = runSimulation(topo, this.simMemory, this.project.options ?? {});
+      this.simResult = runSimulation(topo, this.simMemory, this.project.options ?? {}, this.project);
     } else {
       this.simResult = {
         topo,
@@ -360,7 +367,7 @@ export class AppState {
 
   private runTickerTick(): void {
     if (!this.simEnabled || !this.simResult) return;
-    const changed = advanceTick(this.simResult.topo, this.simMemory);
+    const changed = advanceTick(this.simResult.topo, this.simMemory, this.project);
     if (changed) this.recomputeSim();
   }
 
@@ -415,7 +422,7 @@ export class AppState {
       this.recomputeSim();
       return;
     }
-    advanceTick(res.topo, this.simMemory);
+    advanceTick(res.topo, this.simMemory, this.project);
     this.recomputeSim();
   }
 
@@ -661,10 +668,17 @@ export class AppState {
       if (!circuit) return false;
     }
     fn(next, circuit);
-    try {
-      circuit.wires = normalizeWires(circuit);
-    } catch {
-      /* keep wires as edited */
+    // Keep cached subcircuit interfaces in sync with circuit pins/appearances,
+    // then normalize wires everywhere (instance ports may have moved).
+    for (const c of next.circuits) {
+      for (const comp of c.comps) refreshSubcircuitComp(comp, next);
+    }
+    for (const c of next.circuits) {
+      try {
+        c.wires = normalizeWires(c);
+      } catch {
+        /* keep wires as edited */
+      }
     }
 
     this.project = next;
@@ -957,6 +971,191 @@ export class AppState {
       c.attrs = { ...(c.attrs ?? {}), [name]: value };
     });
     return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Subcircuits, text labels and circuit management (Milestone 3)
+  // -------------------------------------------------------------------------
+
+  /** Whether any circuit instantiates the named circuit as a subcircuit. */
+  circuitIsReferenced(name: string): boolean {
+    return this.project.circuits.some((c) => c.comps.some((x) => x.lib === LIB_SUBCIRCUIT && x.name === name));
+  }
+
+  /** Place a subcircuit instance of `targetName` in the current circuit. */
+  placeSubcircuit(targetName: string, x: number, y: number): string | null {
+    const target = this.project.circuits.find((c) => c.name === targetName);
+    if (!target) return null;
+    if (targetName === this.currentCircuitName) {
+      this.notify('A circuit cannot contain itself as a subcircuit');
+      return null;
+    }
+    const comp: ComponentData = {
+      id: newId('c'),
+      lib: LIB_SUBCIRCUIT,
+      name: targetName,
+      x,
+      y,
+      attrs: {
+        facing: 'east',
+        label: '',
+        labelloc: 'north',
+        labelfont: DEFAULT_FONT,
+        ...subcircuitInstanceAttrs(target),
+      },
+    };
+    const ok = this.mutate(`Add ${targetName}`, (_p, c) => {
+      c.comps.push(comp);
+    });
+    if (!ok) return null;
+    this.pendingSubcircuit = null;
+    this.selectedTool = 'edit';
+    this.setSelection([comp.id], []);
+    return comp.id;
+  }
+
+  /** Place a Text label component at a point (Text tool). */
+  placeText(x: number, y: number): string | null {
+    const comp = makeComponent(LIB_BASE, 'Text', x, y, { text: 'text' });
+    if (!comp) return null;
+    const ok = this.mutate('Add Text', (_p, c) => {
+      c.comps.push(comp);
+    });
+    if (!ok) return null;
+    this.selectedTool = 'edit';
+    this.setSelection([comp.id], []);
+    return comp.id;
+  }
+
+  /** Project > Add Circuit... */
+  addCircuit(): string | null {
+    let n = 1;
+    let name = `circuit${n}`;
+    while (this.project.circuits.some((c) => c.name === name)) {
+      n++;
+      name = `circuit${n}`;
+    }
+    const ok = this.mutate('Add Circuit', (p) => {
+      p.circuits.push({ name, wires: [], comps: [] });
+    });
+    if (!ok) return null;
+    this.switchCircuit(name);
+    this.notify(`Circuit "${name}" added — add Pins to define its interface`);
+    return name;
+  }
+
+  /** Rename a circuit, updating subcircuit instances and the main pointer. */
+  renameCircuit(oldName: string, rawNewName: string): boolean {
+    const newName = rawNewName.trim();
+    if (!newName) {
+      this.notify('Circuit name cannot be empty');
+      return false;
+    }
+    if (newName === oldName) return true;
+    if (this.project.circuits.some((c) => c.name === newName)) {
+      this.notify(`A circuit named "${newName}" already exists`);
+      return false;
+    }
+    const wasCurrent = this.currentCircuitName === oldName;
+    const ok = this.mutate('Rename Circuit', (p) => {
+      const c = p.circuits.find((x) => x.name === oldName);
+      if (c) c.name = newName;
+      if (p.main === oldName) p.main = newName;
+      for (const circ of p.circuits) {
+        for (const comp of circ.comps) {
+          if (comp.lib === LIB_SUBCIRCUIT && comp.name === oldName) comp.name = newName;
+        }
+      }
+    });
+    if (!ok) return false;
+    if (this.memoryByCircuit.has(oldName)) {
+      this.memoryByCircuit.set(newName, this.memoryByCircuit.get(oldName)!);
+      this.memoryByCircuit.delete(oldName);
+    }
+    if (wasCurrent) {
+      this.currentCircuitName = newName;
+      this.selection = { kind: 'circuit', name: newName };
+    }
+    this.recomputeSim();
+    return true;
+  }
+
+  /** Remove a circuit (blocked while referenced by subcircuit instances). */
+  deleteCircuit(name: string): boolean {
+    if (this.project.circuits.length <= 1) {
+      this.notify('A project needs at least one circuit');
+      return false;
+    }
+    if (this.circuitIsReferenced(name)) {
+      this.notify(`"${name}" is used as a subcircuit — remove its instances first`);
+      return false;
+    }
+    const wasCurrent = this.currentCircuitName === name;
+    const ok = this.mutate('Remove Circuit', (p) => {
+      p.circuits = p.circuits.filter((c) => c.name !== name);
+      if (p.main === name) p.main = p.circuits[0]?.name ?? 'main';
+    });
+    if (!ok) return false;
+    this.memoryByCircuit.delete(name);
+    if (wasCurrent) {
+      const fallback = this.project.main;
+      this.memoryByCircuit.set(name, this.simMemory);
+      this.currentCircuitName = fallback;
+      this.simMemory = this.memoryByCircuit.get(fallback) ?? newMemory();
+      this.selection = { kind: 'circuit', name: fallback };
+      this.lvResetSelectionAfterDelete(fallback);
+    }
+    this.recomputeSim();
+    return true;
+  }
+
+  private lvResetSelectionAfterDelete(name: string): void {
+    this.selComponents = [];
+    this.selWires = [];
+    this.selection = { kind: 'circuit', name };
+  }
+
+  setMainCircuit(name: string): boolean {
+    if (!this.project.circuits.some((c) => c.name === name)) return false;
+    if (this.project.main === name) return true;
+    return this.mutate('Set Main Circuit', (p) => {
+      p.main = name;
+    });
+  }
+
+  moveCircuit(name: string, dir: -1 | 1): boolean {
+    const idx = this.project.circuits.findIndex((c) => c.name === name);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= this.project.circuits.length) return false;
+    return this.mutate(dir < 0 ? 'Move Circuit Up' : 'Move Circuit Down', (p) => {
+      const [item] = p.circuits.splice(idx, 1);
+      p.circuits.splice(target, 0, item);
+    });
+  }
+
+  /** Store (or clear, with null) the current circuit's custom appearance. */
+  setAppearanceSpec(spec: AppearanceSpec | null, label = 'Edit Appearance'): boolean {
+    const cur = this.currentCircuit;
+    const nextText = spec ? JSON.stringify(spec) : '';
+    if ((cur.attrs?.__appearance ?? '') === nextText) return false;
+    return this.mutate(label, (_p, c) => {
+      c.attrs = { ...(c.attrs ?? {}), __appearance: nextText };
+    });
+  }
+
+  /** Project > Revert To Default Appearance for the current circuit. */
+  revertAppearance(): boolean {
+    const cur = this.currentCircuit;
+    if (!cur.attrs?.__appearance && !cur.attrs?.__appearRaw) {
+      this.notify('This circuit already uses the default appearance');
+      return false;
+    }
+    return this.mutate('Revert To Default Appearance', (_p, c) => {
+      const attrs = { ...(c.attrs ?? {}) };
+      delete attrs.__appearance;
+      delete attrs.__appearRaw;
+      c.attrs = attrs;
+    });
   }
 
   // -------------------------------------------------------------------------

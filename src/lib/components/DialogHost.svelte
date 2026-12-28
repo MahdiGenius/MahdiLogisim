@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { app } from '../state.svelte';
+  import { analyzeCircuit } from '../sim/engine';
 
   let showGrid = $state(true);
   let saveName = $state('');
@@ -11,8 +12,21 @@
       ? 'About MahdiLogisim'
       : app.dialog === 'saveAs'
         ? 'Save As'
-        : 'Preferences',
+        : app.dialog === 'analyze'
+          ? 'Analyze Circuit'
+          : 'Preferences',
   );
+
+  const analyzeResult = $derived.by(() =>
+    app.dialog === 'analyze'
+      ? analyzeCircuit(app.project, app.currentCircuitName, app.project.options ?? {})
+      : null,
+  );
+
+  function bitsText(value: number | null, width: number): string {
+    if (value === null) return 'x'.repeat(Math.max(1, width));
+    return value.toString(2).padStart(width, '0');
+  }
 
   $effect(() => {
     if (app.dialog === 'preferences') showGrid = app.showGrid;
@@ -59,7 +73,7 @@
       if (e.target === e.currentTarget) close();
     }}
   >
-    <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+    <div class="dlg {app.dialog === 'analyze' ? 'dlg-wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
       <div class="dlg-titlebar">
         <span id="dlg-title">{dialogTitle}</span>
         <button type="button" class="dlg-x" aria-label="Close" title="Close" onclick={close}>
@@ -73,15 +87,15 @@
         <div class="dlg-body about-body">
           <img class="about-icon px" src="/img/logisim-icon-48.png" width="48" height="48" alt="" />
           <div class="about-text">
-            <h2>MahdiLogisim <span>0.3.0 — Milestone 2</span></h2>
+            <h2>MahdiLogisim <span>0.4.0 — Milestone 3</span></h2>
             <p>
               A browser rebuild of Logisim 2.7.2 for Al-Safwa University — Computer Techniques
               Engineering. Design and simulate logic circuits on desktop, Android and iPhone.
             </p>
             <p class="muted">
-              Milestone 2 adds the full libraries: splitters, tunnels, transistors, controlled
-              buffers, plexers, arithmetic, flip-flops, registers, counters, RAM/ROM and the
-              keyboard, displays, LED matrix and TTY — on top of the Milestone 1 core.
+              Milestone 3 adds subcircuits with an appearance editor, complete .circ
+              round-tripping, text labels and Analyze Circuit — on top of the full
+              Milestone 2 libraries.
             </p>
             <p class="muted">
               Based on Logisim by Carl Burch and contributors. Free software under the GNU GPL v2.
@@ -111,6 +125,46 @@
             Downloads <code>{saveName.trim().replace(/\.circ$/i, '') || 'Untitled'}.circ</code> — a
             Logisim 2.7.2 compatible project file.
           </p>
+        </div>
+      {:else if app.dialog === 'analyze'}
+        <div class="dlg-body analyze-body">
+          {#if analyzeResult?.error}
+            <p>{analyzeResult.error}</p>
+          {:else if analyzeResult}
+            <div class="analyze-scroll">
+              <table class="analyze-table">
+                <thead>
+                  <tr>
+                    {#each analyzeResult.inputs as pin (pin.compId)}
+                      <th>{pin.label}</th>
+                    {/each}
+                    <th class="sep-col"></th>
+                    {#each analyzeResult.outputs as pin (pin.compId)}
+                      <th>{pin.label}</th>
+                    {/each}
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each analyzeResult.rows as row, ri (ri)}
+                    <tr>
+                      {#each row.inputs as v, i (i)}
+                        <td>{bitsText(v, analyzeResult.inputs[i].width)}</td>
+                      {/each}
+                      <td class="sep-col"></td>
+                      {#each row.outputs as v, i (i)}
+                        <td>{bitsText(v, analyzeResult.outputs[i].width)}</td>
+                      {/each}
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+            <h3>Expressions (unminimized)</h3>
+            {#each analyzeResult.expressions as e (e.label)}
+              <p class="expr"><code>{e.label}</code> = {e.expr}</p>
+            {/each}
+            <p class="muted">Sequential state is reset for every row (combinational analysis).</p>
+          {/if}
         </div>
       {:else}
         <div class="dlg-body prefs-body">
@@ -149,6 +203,59 @@
     align-items: center;
     justify-content: center;
     padding: 16px;
+  }
+
+  .dlg-wide {
+    width: min(760px, 100%) !important;
+  }
+
+  .analyze-body {
+    max-height: 62vh;
+    overflow: auto;
+  }
+
+  .analyze-body h3 {
+    margin: 12px 0 4px;
+    font-size: 12px;
+  }
+
+  .analyze-scroll {
+    overflow: auto;
+    border: 1px solid #808080;
+    background: #ffffff;
+    max-height: 320px;
+  }
+
+  .analyze-table {
+    border-collapse: collapse;
+    font-family: Consolas, 'Courier New', monospace;
+    font-size: 11px;
+    margin: 0 auto;
+  }
+
+  .analyze-table th,
+  .analyze-table td {
+    border: 1px solid #c8c8c8;
+    padding: 1px 8px;
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .analyze-table th {
+    background: #f0f0f0;
+    font-family: Tahoma, 'Segoe UI', Verdana, sans-serif;
+    font-weight: 700;
+  }
+
+  .analyze-table .sep-col {
+    border-left: 2px solid #808080;
+    border-right: 2px solid #808080;
+    padding: 0 1px;
+  }
+
+  .expr {
+    margin: 0 0 3px;
+    word-break: break-all;
   }
 
   .dlg {

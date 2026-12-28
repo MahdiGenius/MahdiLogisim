@@ -108,7 +108,22 @@ export function runAction(app: AppState, action: string): void {
 
     // ----- Project -----
     case 'project.addCircuit':
-      app.notify('Adding circuits arrives with subcircuits in Milestone 3');
+      app.addCircuit();
+      break;
+    case 'project.moveCircuitUp':
+      app.moveCircuit(app.currentCircuitName, -1);
+      break;
+    case 'project.moveCircuitDown':
+      app.moveCircuit(app.currentCircuitName, 1);
+      break;
+    case 'project.setMain':
+      app.setMainCircuit(app.currentCircuitName);
+      break;
+    case 'project.removeCircuit':
+      app.deleteCircuit(app.currentCircuitName);
+      break;
+    case 'project.revertAppearance':
+      app.revertAppearance();
       break;
     case 'project.loadBuiltin':
     case 'project.loadLogisim':
@@ -131,10 +146,9 @@ export function runAction(app: AppState, action: string): void {
       break;
     case 'project.editAppearance':
       app.editorView = 'appearance';
-      app.notify('The appearance editor arrives in Milestone 3');
       break;
     case 'project.analyze':
-      app.notify('Analyze Circuit arrives in Milestone 3');
+      app.openDialog('analyze');
       break;
     case 'project.stats':
       app.notify(projectStats(app));

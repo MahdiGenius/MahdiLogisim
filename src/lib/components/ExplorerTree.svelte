@@ -214,6 +214,24 @@
           {/if}
           <span class="tlabel" style:font-size={`${11 * s}px`}>{row.label}</span>
         </div>
+        {#if row.kind === 'circuit' && row.name !== app.currentCircuitName}
+          <button
+            type="button"
+            class="place-btn {app.pendingSubcircuit === row.name ? 'pending' : ''}"
+            title={`Place "${row.label}" as a subcircuit`}
+            aria-label={`Place ${row.label} as subcircuit`}
+            style:top={`${2 * s}px`}
+            style:height={`${12 * s}px`}
+            style:width={`${18 * s}px`}
+            style:font-size={`${11 * s}px`}
+            onclick={(e) => {
+              e.stopPropagation();
+              app.pendingSubcircuit = row.name;
+              app.selectTool('edit');
+              app.notify(`Click in the canvas to place "${row.label}"`);
+            }}
+          >＋</button>
+        {/if}
       </div>
     {/each}
   </div>
@@ -251,6 +269,28 @@
     min-width: max-content;
     cursor: default;
     outline: none;
+  }
+
+  .place-btn {
+    position: absolute;
+    right: 4px;
+    padding: 0;
+    border: 1px solid #a0a0a0;
+    background: #f0f0f0;
+    color: #000000;
+    line-height: 1;
+    cursor: default;
+    z-index: 2;
+  }
+
+  .place-btn:hover {
+    background: #91c9f7;
+  }
+
+  .place-btn.pending {
+    background: #0078d7;
+    color: #ffffff;
+    border-color: #000000;
   }
 
   .trow:focus-visible .tcell {

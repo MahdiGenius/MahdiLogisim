@@ -162,6 +162,17 @@ export function rotateBounds(b: Bounds, from: Direction, to: Direction, xc = 0, 
   return { ...b };
 }
 
+/** Point rotation mirroring Bounds.rotate formulas (w=h=0 case). */
+export function rotatePoint(x: number, y: number, from: Direction, to: Direction, xc = 0, yc = 0): Loc {
+  const degrees = (dirDegrees(to) - dirDegrees(from) + 360) % 360;
+  const dx = x - xc;
+  const dy = y - yc;
+  if (degrees === 90) return { x: xc + dy, y: yc - dx };
+  if (degrees === 180) return { x: xc - dx, y: yc - dy };
+  if (degrees === 270) return { x: xc - dy, y: yc + dx };
+  return { x, y };
+}
+
 export const DIRS: Direction[] = ['east', 'north', 'west', 'south'];
 
 export function dirFromString(s: string | undefined | null, fallback: Direction = 'east'): Direction {

@@ -4,7 +4,7 @@
 
 [![Live app](https://img.shields.io/badge/live-mahdilogisim.pages.dev-0078d7)](https://mahdilogisim.pages.dev)
 [![License: GPL v2](https://img.shields.io/badge/license-GPL--2.0-blue)](LICENSE)
-[![Status: Milestone 2](https://img.shields.io/badge/status-Milestone%202-orange)](#roadmap)
+[![Status: Milestone 3](https://img.shields.io/badge/status-Milestone%203-orange)](#roadmap)
 
 A browser-based (PWA) rebuild of **Logisim 2.7.2** for first-stage Computer Techniques
 Engineering students at **Al-Safwa University** — and anyone who wants the familiar
@@ -23,10 +23,10 @@ classic Logisim look and workflow without installing Java.
 
 </div>
 
-## Status — Milestone 2
+## Status — Milestone 3
 
-Milestone 2 adds **all remaining built-in Logisim 2.7.2 libraries** on top of the
-Milestone 1 core simulator, editing tools and local files:
+Milestone 3 adds **subcircuits, the appearance editor, complete `.circ` round-tripping
+and circuit analysis** on top of the Milestone 2 core:
 
 - **Circuit editing** — place and wire components on the dotted sheet, select and
   multi-select (Shift-click, marquee), drag-move, copy/cut/paste/duplicate/delete,
@@ -52,7 +52,20 @@ Milestone 1 core simulator, editing tools and local files:
   - *Input/Output:* Joystick (drag to move), Keyboard (type-ahead buffer), 7-Segment
     and Hex Digit displays, LED (Dot) Matrix with persistence, and TTY.
   Attributes are edited live in the Attributes pane (including the Splitter's per-bit
-  routes and the ROM contents hex editor).
+  routes and the ROM contents hex editor) — **plus all of Milestone 3:**
+  - *Subcircuits:* add circuits (Project > Add Circuit), define their interface with
+    Pins, and place instances from the Explorer (＋ button, then click the canvas).
+    Instances simulate nested circuits recursively (including counters/clocks inside),
+    can be rotated (Facing), labeled, and opened with right-click > View Subcircuit.
+    Renaming/deleting circuits updates or blocks affected instances safely.
+  - *Appearance editor:* Project > Edit Circuit Appearance draws the circuit's
+    appearance (Logisim's default rectangle with notch, or a custom shape imported
+    from a `.circ` file). Add/move/delete rectangles, ovals, lines, text and ports by
+    dragging; instances use the edited appearance immediately.
+  - *Text labels:* the Text tool places editable text components that round-trip in
+    `.circ` files.
+  - *Analyze Circuit:* Simulate > Analyze Circuit… computes the truth table over the
+    circuit's input/output pins (up to 12 input bits) with sum-of-products expressions.
 - **Simulation engine** — bit-bundle nets with junction merging, width checks, tri-state
   and error propagation, fixed-point settling with oscillation detection, persistent
   component state, Poke press/release, live wire and port coloring, Probe/LED readouts,
@@ -71,14 +84,13 @@ Milestone 1 core simulator, editing tools and local files:
   Logisim 2.7.2 for the supported components, with a warning when unsupported parts are
   skipped.
 - **Desktop and mobile shell** — Logisim 2.7.2 layout, original icons, menus, About
-  0.3.0 / Preferences / Save As dialogs, mobile menu sheet and Explorer/Attributes
+  0.4.0 / Preferences / Save As dialogs, mobile menu sheet and Explorer/Attributes
   drawer, and the offline PWA foundation.
 
-> Subcircuits, the appearance editor and Analyze Circuit arrive in **Milestone 3**
-> (see the roadmap below). Final touch polish (loupe, etc.) and device testing are
-> scheduled for **Milestone 4**.
+> Final touch polish (loupe, etc.), device testing and the v1.0 launch are scheduled
+> for **Milestone 4** (see the roadmap below).
 
-### Using Milestone 2
+### Using Milestone 3
 
 - **Tools:** Poke (press/click pins, buttons and clocks), Edit (select, move, wire
   endpoints, marquee), Wiring (click-click chain or drag between points), and placement
@@ -111,17 +123,18 @@ Mouse: right-click (or `Ctrl`+click) opens the context menu, middle-drag pans, t
 scrolls, and `Ctrl`+wheel zooms. Touch: pinch to zoom, drag to pan, long-press for the
 context menu, tap to place or poke.
 
-### `.circ` compatibility (Milestone 2)
+### `.circ` compatibility (Milestone 3)
 
 Exported files use Logisim's XML format (`project source="2.7.2"`, library indices,
 `<main>`, `<options>`, `<mappings>`, `<toolbar>`, circuit `<a>` attributes and component
 `<comp>`/`<wire>` elements) and omit default attribute values like Logisim does.
-Import accepts real Logisim 2.7.2 project files for every component above — all
-bundled libraries except subcircuit instances and Text labels, which are skipped with
-a visible warning (the project is marked modified so saving never silently drops
-them). Library indices are resolved through each file's own `<lib desc="…">`
-declarations, so files saved with different library orderings load correctly.
-Subcircuits and the appearance editor are planned for Milestone 3.
+Import accepts real Logisim 2.7.2 project files for every component above, including
+subcircuit instances (resolved through each file's own `<lib desc="…">` declarations,
+so files saved with different library orderings load correctly), Text labels and
+custom circuit appearances (shapes and ports are parsed; untouched appearances are
+preserved verbatim on save). The Logisim documentation samples load and simulate,
+including `buildMuxCustom.circ` with its custom subcircuit appearance and the
+16-bit CPU sample with nested register-file subcircuits.
 
 ## Roadmap
 
@@ -130,7 +143,7 @@ Subcircuits and the appearance editor are planned for Milestone 3.
 | **M0 — Foundation & UI shell** | Repository, Vite + Svelte 5 + TypeScript + PWA, Swing-style theme, full menus/toolbars/explorer/attributes, grid canvas, mobile shell, first Cloudflare Pages deployment. | ✅ Done |
 | **M1 — Core simulator & editing** | Circuit model, bit bundles, wires and junctions, gates, pins, LED, clock, constants, Poke/Edit/Wiring/Text tools, selection/move/delete, copy/paste, undo/redo, local save + partial `.circ` import/export. | ✅ Done |
 | **M2 — Full libraries** | All remaining Logisim 2.7.2 bundled libraries — Wiring extras, Controlled Buffer/Inverter, Plexers, Arithmetic, Memory (flip-flops, registers, counters, shift registers, RAM/ROM), Input/Output — with full attribute editing and `.circ` support. | ✅ Done |
-| **M3 — Subcircuits & full `.circ`** | Subcircuits, appearance editor, project/circuit operations, project options, complete `.circ` round-trip with real Logisim files, Analyze Circuit. | Planned |
+| **M3 — Subcircuits & full `.circ`** | Subcircuits (nested simulation), appearance editor, project/circuit operations, complete `.circ` round-trip with real Logisim files, Analyze Circuit. | ✅ Done |
 | **M4 — Touch polish & launch** | Final touch polish (loupe, device testing), offline PWA polish, README, **v1.0**. | Planned |
 
 Known limitations by design: external JAR libraries are not supported (bundled libraries
