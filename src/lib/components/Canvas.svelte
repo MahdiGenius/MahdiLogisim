@@ -124,6 +124,11 @@
         if (!(`negate${i}` in attrs)) attrs[`negate${i}`] = false;
       }
     }
+    if (def.kind === 'splitter') {
+      for (const ad of def.getAttrs(attrs)) {
+        if (!(ad.name in attrs)) attrs[ad.name] = ad.default;
+      }
+    }
     return attrs;
   }
 
@@ -783,6 +788,12 @@
       return;
     }
 
+    if (mode === 'poke' && activePoke) {
+      const w = toWorld(e.clientX, e.clientY);
+      app.pokeDragAt(activePoke, w.x, w.y);
+      return;
+    }
+
     if (mode === 'pan' || mode === 'tapOrPan') {
       const dx = e.clientX - startClient.x;
       const dy = e.clientY - startClient.y;
@@ -1170,7 +1181,27 @@
   }
 
   function onWindowKeyDown(e: KeyboardEvent) {
+    // Route keys to the focused poke target (keyboard / register / RAM pokers).
+    if (app.selectedTool === 'poke' && app.pokeFocusId && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const t = e.target as HTMLElement | null;
+      const editing =
+        !!t &&
+        (t.tagName === 'INPUT' ||
+          t.tagName === 'TEXTAREA' ||
+          t.tagName === 'SELECT' ||
+          t.isContentEditable);
+      if (!editing && e.key !== 'Escape') {
+        if (app.pokeKeyDown(e.key)) {
+          e.preventDefault();
+          return;
+        }
+      }
+    }
     if (e.key === 'Escape') {
+      if (app.pokeFocusId) {
+        app.pokeFocusId = null;
+        return;
+      }
       if (ctxMenu) {
         ctxMenu = null;
         return;

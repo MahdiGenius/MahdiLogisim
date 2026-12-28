@@ -127,18 +127,27 @@ export function dirRadians(d: Direction): number {
   }
 }
 
-/** Direction.translate: move distance `d` while facing `dir`. */
-export function translateDir(x: number, y: number, dir: Direction, d: number): Loc {
+/**
+ * Direction.translate(dir, dist, right): move `dist` while facing `dir`,
+ * shifted `right` units to the right of the facing direction.
+ * (east: +x,+right; west: -x,-right; south: -right,+y; north: +right,-y)
+ */
+export function translateDir(x: number, y: number, dir: Direction, d: number, right = 0): Loc {
   switch (dir) {
     case 'east':
-      return { x: x + d, y };
+      return { x: x + d, y: y + right };
     case 'west':
-      return { x: x - d, y };
+      return { x: x - d, y: y - right };
     case 'north':
-      return { x, y: y - d };
+      return { x: x + right, y: y - d };
     default:
-      return { x, y: y + d };
+      return { x: x - right, y: y + d };
   }
+}
+
+/** Direction.reverse() */
+export function reverseDir(d: Direction): Direction {
+  return oppositeDir(d);
 }
 
 /** Bounds.rotate(from, to, xc, yc) for multiples of 90 degrees, y-down. */

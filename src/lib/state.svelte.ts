@@ -25,22 +25,30 @@ import {
   attrStr,
   getCompDefOf,
   makeComponent,
+  memAddrBits,
+  memDataBits,
+  memDisplayColumns,
   toolForLibraryTool,
+  widthOf,
   type ToolId,
 } from './sim/library';
 import {
   advanceTick,
   buildTopology,
   compMemory,
+  isPokeableKind,
   newMemory,
   normalizeWires,
+  pokeKeyInput,
   pokePress,
   releasePoke,
   runSimulation,
+  updateJoystickDrag,
   type PokeToken,
   type SimMemory,
   type SimState,
 } from './sim/engine';
+import { formatMemContents, memGet, memSet, parseMemContents } from './sim/mem';
 import { parseCirc, serializeCirc, validateProject } from './sim/circ';
 import { downloadCirc } from './sim/fileOps';
 import {
@@ -134,6 +142,8 @@ export class AppState {
   simEnabled = $state(true);
   ticksEnabled = $state(false);
   tickFrequency = $state(1);
+  /** Component retaining poke-keyboard focus (keyboard/register/RAM pokers). */
+  pokeFocusId = $state<string | null>(null);
   simMemory = $state.raw<SimMemory>(newMemory());
   simResult = $state.raw<SimState | null>(null);
   private memoryByCircuit = new Map<string, SimMemory>();
@@ -423,15 +433,17 @@ export class AppState {
     const topo = res.topo;
     for (let i = topo.comps.length - 1; i >= 0; i--) {
       const ct = topo.comps[i];
-      const kind = ct.def.kind;
-      if (kind !== 'button' && kind !== 'clock' && kind !== 'pin') continue;
-      if (kind === 'pin' && attrStr(ct.comp.attrs, 'output', 'false') === 'true') continue;
+      if (!isPokeableKind(ct)) continue;
+      if (ct.def.kind === 'pin' && attrStr(ct.comp.attrs, 'output', 'false') === 'true') continue;
       const lx = worldX - ct.comp.x;
       const ly = worldY - ct.comp.y;
       const bds = ct.def.bounds(ct.comp.attrs);
       if (!(lx >= bds.x && lx < bds.x + bds.w && ly >= bds.y && ly < bds.y + bds.h)) continue;
       const token = pokePress(ct, lx, ly, this.simMemory);
       if (token) {
+        if (token.kind === 'kbd' || token.kind === 'mem' || token.kind === 'shiftreg' || token.kind === 'focus') {
+          this.pokeFocusId = ct.comp.id;
+        }
         this.recomputeSim();
         return { token, compId: ct.comp.id, lx, ly };
       }
@@ -460,15 +472,107 @@ export class AppState {
     if (changed) this.recomputeSim();
   }
 
+  /** Drag update for an active joystick poke. */
+  pokeDragAt(press: { token: PokeToken; compId: string }, worldX: number, worldY: number): void {
+    if (press.token.kind !== 'joystick') return;
+    const res = this.simResult;
+    if (!res) return;
+    const ct = res.topo.compById.get(press.compId);
+    if (!ct) return;
+    if (updateJoystickDrag(ct, worldX - ct.comp.x, worldY - ct.comp.y, this.simMemory)) {
+      this.recomputeSim();
+    }
+  }
+
+  /** Route a keyboard press to the focused poke target. Returns true if handled. */
+  pokeKeyDown(key: string): boolean {
+    const id = this.pokeFocusId;
+    if (!id) return false;
+    const res = this.simResult;
+    if (!res) return false;
+    const ct = res.topo.compById.get(id);
+    if (!ct) {
+      this.pokeFocusId = null;
+      return false;
+    }
+    if (ct.def.kind === 'rom') return this.romPokeKey(ct.comp.id, key);
+    const changed = pokeKeyInput(ct, key, this.simMemory);
+    if (changed) this.recomputeSim();
+    return changed;
+  }
+
+  /** ROM contents poker (MemPoker): edits live in the contents attribute. */
+  private romPokeKey(compId: string, key: string): boolean {
+    const res = this.simResult;
+    if (!res) return false;
+    const ct = res.topo.compById.get(compId);
+    if (!ct) return false;
+    const attrs = ct.comp.attrs;
+    const aw = memAddrBits(attrs);
+    const dw = memDataBits(attrs);
+    const cols = memDisplayColumns(aw, dw);
+    const last = 2 ** aw - 1;
+    let m = compMemory(this.simMemory, compId);
+    if (!m) {
+      m = { memCursor: -1, memScroll: 0, memPokeVal: 0, memCurrent: -1 };
+      this.simMemory.comps[compId] = m;
+    }
+    if (m.memScroll === undefined) m.memScroll = 0;
+    const hexDigit = key.length === 1 && /^[0-9a-fA-F]$/.test(key) ? parseInt(key, 16) : NaN;
+    const isHex = Number.isFinite(hexDigit);
+    if (m.memCursor === undefined || m.memCursor < 0) {
+      if (isHex) {
+        m.memScroll = ((m.memScroll * 16 + hexDigit) & last) | 0;
+        this.recomputeSim();
+        return true;
+      }
+      if (key === ' ') { m.memScroll += 3 * cols; this.recomputeSim(); return true; }
+      if (key === 'Enter') { m.memScroll += cols; this.recomputeSim(); return true; }
+      if (key === 'Backspace' || key === 'Delete') {
+        m.memScroll = Math.max(0, m.memScroll - cols);
+        this.recomputeSim();
+        return true;
+      }
+      return false;
+    }
+    const cursor = m.memCursor;
+    const parsed = parseMemContents(attrStr(attrs, 'contents', ''));
+    const map = parsed ? new Map(parsed.map) : new Map<number, number>();
+    if (isHex) {
+      if (m.memPokeVal === undefined) m.memPokeVal = memGet(map, cursor);
+      m.memPokeVal = m.memPokeVal * 16 + hexDigit;
+      memSet(map, cursor, m.memPokeVal, dw);
+      const text = formatMemContents(aw, dw, map);
+      this.mutate('Edit ROM Contents', (_p, c) => {
+        const t = c.comps.find((x) => x.id === compId);
+        if (t) t.attrs = { ...t.attrs, contents: text };
+      });
+      return true;
+    }
+    let next: number | null = null;
+    if (key === ' ' || key === 'Tab') next = cursor + 1;
+    else if (key === 'Enter') next = cursor + cols;
+    else if (key === 'Backspace' || key === 'Delete') next = cursor - 1;
+    if (next === null || next < 0 || next > last) return false;
+    m.memCursor = next;
+    m.memPokeVal = memGet(map, next);
+    // scrollToShow
+    const aligned = Math.floor(next / cols) * cols;
+    const curTop = Math.floor(m.memScroll / cols) * cols;
+    if (aligned < curTop) m.memScroll = aligned;
+    else if (aligned >= curTop + 4 * cols) m.memScroll = Math.max(0, aligned - 3 * cols);
+    this.recomputeSim();
+    return true;
+  }
+
   /** Is the world point over a component the Poke tool can press? */
   canPokeAt(worldX: number, worldY: number): boolean {
     const res = this.simResult;
     if (!res) return false;
     for (let i = res.topo.comps.length - 1; i >= 0; i--) {
       const ct = res.topo.comps[i];
-      const kind = ct.def.kind;
-      if (kind !== 'button' && kind !== 'clock' && kind !== 'pin') continue;
-      if (kind === 'pin' && attrStr(ct.comp.attrs, 'output', 'false') === 'true') continue;
+      if (!isPokeableKind(ct)) continue;
+      if (ct.def.kind === 'pin' && attrStr(ct.comp.attrs, 'output', 'false') === 'true') continue;
       const lx = worldX - ct.comp.x;
       const ly = worldY - ct.comp.y;
       const bds = ct.def.bounds(ct.comp.attrs);
@@ -494,6 +598,39 @@ export class AppState {
         return m.sending?.toDisplayString() ?? null;
       case 'button':
         return m.pressed ? '1' : '0';
+      case 'flipflop':
+        return m.seqValue?.toDisplayString() ?? null;
+      case 'register':
+        return Value.createKnown(widthOf(comp.attrs), m.regInt ?? 0).toDisplayString();
+      case 'counter':
+        return Value.createKnown(widthOf(comp.attrs), m.regInt ?? 0).toDisplayString();
+      case 'shift-register': {
+        if (!m.shiftVals) return null;
+        return m.shiftVals.map((v) => v.toHexString()).join(' ');
+      }
+      case 'random':
+        return m.rand ? Value.createKnown(widthOf(comp.attrs), m.rand.value).toDisplayString() : null;
+      case 'ram': {
+        const cur = m.memCurrent ?? -1;
+        if (cur < 0 || !m.memMap) return null;
+        return `0x${cur.toString(16)}: 0x${memGet(m.memMap, cur).toString(16)}`;
+      }
+      case 'rom': {
+        const cur = m.memCurrent ?? -1;
+        if (cur < 0) return null;
+        const parsed = parseMemContents(attrStr(comp.attrs, 'contents', ''));
+        if (!parsed) return null;
+        return `0x${cur.toString(16)}: 0x${memGet(parsed.map, cur).toString(16)}`;
+      }
+      case 'keyboard':
+        return m.kbdBuf !== undefined ? m.kbdBuf : null;
+      case 'tty':
+        return m.ttyLastRow ?? null;
+      case 'joystick':
+        return `${m.joyX ?? 0},${m.joyY ?? 0}`;
+      case 'seven-segment':
+      case 'hex-digit':
+        return m.segSummary !== undefined ? `0x${m.segSummary.toString(16)}` : null;
       default:
         return null;
     }

@@ -12,10 +12,12 @@ import {
 import {
   DEFAULT_FONT,
   DIRS,
+  boundsContains,
   clampWidth,
   convertInt,
   dirFromString,
   intToBits,
+  maskForWidth,
   rotateBounds,
   translateDir,
   type AttrValue,
@@ -24,7 +26,8 @@ import {
   type Direction,
   type Loc,
 } from './model';
-import { bounds as mkBounds, newId } from './model';
+import { bounds as mkBounds, newId, oppositeDir, parseFont } from './model';
+import { defaultMemContents, formatMemContents, parseMemContents } from './mem';
 
 // ---------------------------------------------------------------------------
 // Tools
@@ -55,7 +58,44 @@ export type ToolId =
   | 'ground'
   | 'pull'
   | 'button'
-  | 'led';
+  | 'led'
+  | 'splitter'
+  | 'tunnel'
+  | 'transistor'
+  | 'transmission'
+  | 'bitextender'
+  | 'controlled-buffer'
+  | 'controlled-inverter'
+  | 'multiplexer'
+  | 'demultiplexer'
+  | 'decoder'
+  | 'priority-encoder'
+  | 'bit-selector'
+  | 'adder'
+  | 'subtractor'
+  | 'multiplier'
+  | 'divider'
+  | 'negator'
+  | 'comparator'
+  | 'shifter'
+  | 'bit-adder'
+  | 'bit-finder'
+  | 'd-flipflop'
+  | 't-flipflop'
+  | 'jk-flipflop'
+  | 'sr-flipflop'
+  | 'register'
+  | 'counter'
+  | 'shift-register'
+  | 'random'
+  | 'ram'
+  | 'rom'
+  | 'joystick'
+  | 'keyboard'
+  | 'seven-segment'
+  | 'hex-digit'
+  | 'dot-matrix'
+  | 'tty';
 
 export const TOOL_TIPS: Record<ToolId, string> = {
   poke: 'Poke Tool — change values within circuit',
@@ -83,6 +123,43 @@ export const TOOL_TIPS: Record<ToolId, string> = {
   pull: 'Pull Resistor',
   button: 'Button',
   led: 'LED',
+  splitter: 'Splitter',
+  tunnel: 'Tunnel',
+  transistor: 'Transistor',
+  transmission: 'Transmission Gate',
+  bitextender: 'Bit Extender',
+  'controlled-buffer': 'Controlled Buffer',
+  'controlled-inverter': 'Controlled Inverter',
+  multiplexer: 'Multiplexer',
+  demultiplexer: 'Demultiplexer',
+  decoder: 'Decoder',
+  'priority-encoder': 'Priority Encoder',
+  'bit-selector': 'Bit Selector',
+  adder: 'Adder',
+  subtractor: 'Subtractor',
+  multiplier: 'Multiplier',
+  divider: 'Divider',
+  negator: 'Negator',
+  comparator: 'Comparator',
+  shifter: 'Shifter',
+  'bit-adder': 'Bit Adder',
+  'bit-finder': 'Bit Finder',
+  'd-flipflop': 'D Flip-Flop',
+  't-flipflop': 'T Flip-Flop',
+  'jk-flipflop': 'J-K Flip-Flop',
+  'sr-flipflop': 'S-R Flip-Flop',
+  register: 'Register',
+  counter: 'Counter',
+  'shift-register': 'Shift Register',
+  random: 'Random Generator',
+  ram: 'RAM',
+  rom: 'ROM',
+  joystick: 'Joystick',
+  keyboard: 'Keyboard',
+  'seven-segment': '7-Segment Display',
+  'hex-digit': 'Hex Digit Display',
+  'dot-matrix': 'LED Matrix',
+  tty: 'TTY',
 };
 
 /** Alignment constants from GraphicsUtil / TextField. */
@@ -99,6 +176,9 @@ export const V_CENTER_OVERALL = 3;
 export const LIB_DESCS = ['#Wiring', '#Gates', '#Plexers', '#Arithmetic', '#Memory', '#I/O', '#Base'] as const;
 export const LIB_WIRING = 0;
 export const LIB_GATES = 1;
+export const LIB_PLEXERS = 2;
+export const LIB_ARITH = 3;
+export const LIB_MEMORY = 4;
 export const LIB_IO = 5;
 
 // ---------------------------------------------------------------------------
@@ -115,7 +195,9 @@ export type AttrKind =
   | 'string'
   | 'font'
   | 'color'
-  | 'hexint';
+  | 'hexint'
+  | 'multiline'
+  | 'bitout';
 
 export interface AttrOption {
   value: string;
@@ -168,7 +250,40 @@ export type CompKind =
   | 'button'
   | 'gate'
   | 'not'
-  | 'buffer';
+  | 'buffer'
+  | 'splitter'
+  | 'tunnel'
+  | 'transistor'
+  | 'transmission'
+  | 'bitextender'
+  | 'controlled'
+  | 'multiplexer'
+  | 'demultiplexer'
+  | 'decoder'
+  | 'priority-encoder'
+  | 'bit-selector'
+  | 'adder'
+  | 'subtractor'
+  | 'multiplier'
+  | 'divider'
+  | 'negator'
+  | 'comparator'
+  | 'shifter'
+  | 'bit-adder'
+  | 'bit-finder'
+  | 'flipflop'
+  | 'register'
+  | 'counter'
+  | 'shift-register'
+  | 'random'
+  | 'ram'
+  | 'rom'
+  | 'joystick'
+  | 'keyboard'
+  | 'seven-segment'
+  | 'hex-digit'
+  | 'dot-matrix'
+  | 'tty';
 
 export interface GateMeta {
   type: 'and' | 'or' | 'nand' | 'nor' | 'xor' | 'xnor' | 'odd' | 'even';
@@ -195,6 +310,8 @@ export interface CompDef {
   /** whether this factory's attributes are generated from a gate-style list */
   gateAttrs?: boolean;
   isXor?: boolean;
+  /** custom hit test in offset coordinates (Splitter / Plexers / transistor shapes) */
+  contains?(attrs: Record<string, AttrValue>, lx: number, ly: number, hint?: LayoutHint): boolean;
 }
 
 const DIR_OPTIONS: AttrOption[] = [
@@ -1306,6 +1423,1519 @@ function makeBufferDef(): CompDef {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 2 definitions (Wiring extras, Controlled gates, Plexers,
+// Arithmetic, Memory, I/O) — ports to Logisim 2.7.2 std/* factories.
+// ---------------------------------------------------------------------------
+
+const opt = (value: string, label: string): AttrOption => ({ value, label });
+
+const A_FACING_WEST: AttrDef = { name: 'facing', label: 'Facing', kind: 'direction', default: 'west' };
+const A_TRIGGER: AttrDef = {
+  name: 'trigger', label: 'Trigger', kind: 'option', default: 'rising',
+  options: [opt('rising', 'Rising Edge'), opt('falling', 'Falling Edge'), opt('high', 'High Level'), opt('low', 'Low Level')],
+};
+const A_EDGE_TRIGGER: AttrDef = {
+  name: 'trigger', label: 'Trigger', kind: 'option', default: 'rising',
+  options: [opt('rising', 'Rising Edge'), opt('falling', 'Falling Edge')],
+};
+const A_SELECT_BITS: AttrDef = { name: 'select', label: 'Select Bits', kind: 'bitwidth', default: 1, min: 1, max: 5 };
+const A_SELLOC: AttrDef = {
+  name: 'selloc', label: 'Select Location', kind: 'option', default: 'bl',
+  options: [opt('bl', 'Bottom/Left'), opt('tr', 'Top/Right')],
+};
+const A_TRISTATE_PLEX: AttrDef = { name: 'tristate', label: 'Three-state?', kind: 'bool', default: false };
+const A_DISABLED_OUT: AttrDef = {
+  name: 'disabled', label: 'Disabled Output', kind: 'option', default: 'Z',
+  options: [opt('Z', 'Floating'), opt('0', 'Zero')],
+};
+const A_ENABLE_PLEX: AttrDef = { name: 'enable', label: 'Include Enable?', kind: 'bool', default: true };
+const A_GATE_LOC: AttrDef = {
+  name: 'gate', label: 'Gate Location', kind: 'option', default: 'tl',
+  options: [opt('tl', 'Top/Left'), opt('br', 'Bottom/Right')],
+};
+const A_WIDTH8: AttrDef = { name: 'width', label: 'Data Bits', kind: 'bitwidth', default: 8, min: 1, max: 32 };
+
+function widthAttr(defaultW: number): AttrDef {
+  return { name: 'width', label: 'Data Bits', kind: 'bitwidth', default: defaultW, min: 1, max: 32 };
+}
+function labelTopCenter(attrs: Record<string, AttrValue>, yOff: number): LabelLayout | null {
+  const text = attrStr(attrs, 'label', '');
+  if (!text) return null;
+  return {
+    text, x: 0, y: yOff, halign: H_CENTER, valign: V_BASELINE,
+    font: attrStr(attrs, 'labelfont', DEFAULT_FONT) || DEFAULT_FONT, color: '#000000',
+  };
+}
+
+// --- Splitter ---------------------------------------------------------------
+
+/** SplitterAttributes.computeDistribution(fanout, bits, order) */
+export function computeDistribution(fanout: number, bits: number, order = 1): number[] {
+  const ret: number[] = new Array(Math.max(0, bits)).fill(0);
+  if (bits <= 0 || fanout <= 0) return ret;
+  if (order >= 0) {
+    if (fanout >= bits) {
+      for (let i = 0; i < bits; i++) ret[i] = i + 1;
+    } else {
+      let threadsPerEnd = Math.floor(bits / fanout);
+      let endsWithExtra = bits % fanout;
+      let curEnd = -1;
+      let leftInEnd = 0;
+      for (let i = 0; i < bits; i++) {
+        if (leftInEnd === 0) {
+          ++curEnd;
+          leftInEnd = threadsPerEnd;
+          if (endsWithExtra > 0) { ++leftInEnd; --endsWithExtra; }
+        }
+        ret[i] = 1 + curEnd;
+        --leftInEnd;
+      }
+    }
+  } else {
+    if (fanout >= bits) {
+      for (let i = 0; i < bits; i++) ret[i] = fanout - i;
+    } else {
+      let threadsPerEnd = Math.floor(bits / fanout);
+      let endsWithExtra = bits % fanout;
+      let curEnd = -1;
+      let leftInEnd = 0;
+      for (let i = bits - 1; i >= 0; i--) {
+        if (leftInEnd === 0) {
+          ++curEnd;
+          leftInEnd = threadsPerEnd;
+          if (endsWithExtra > 0) { ++leftInEnd; --endsWithExtra; }
+        }
+        ret[i] = 1 + curEnd;
+        --leftInEnd;
+      }
+    }
+  }
+  return ret;
+}
+
+export interface SplitterInfo {
+  fanout: number;
+  incoming: number;
+  /** per incoming bit: 0 = nowhere, else 1..fanout end index */
+  bitEnd: number[];
+  /** per incoming bit: position within its end, or -1 */
+  bitThread: number[];
+  /** width of each end (index 0..fanout-1 for ends 1..fanout) */
+  endWidths: number[];
+}
+
+export function splitterInfo(attrs: Record<string, AttrValue>): SplitterInfo {
+  const fanout = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'fanout', 2))));
+  const incoming = clampWidth(attrNum(attrs, 'incoming', 2));
+  const dflt = computeDistribution(fanout, incoming, 1);
+  const bitEnd: number[] = new Array(incoming);
+  const bitThread: number[] = new Array(incoming).fill(-1);
+  const endWidths: number[] = new Array(fanout).fill(0);
+  for (let i = 0; i < incoming; i++) {
+    const raw = attrs[`bit${i}`];
+    let e = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : dflt[i];
+    if (e < 0 || e > fanout) e = dflt[i];
+    bitEnd[i] = e;
+    if (e > 0) {
+      bitThread[i] = endWidths[e - 1];
+      endWidths[e - 1]++;
+    }
+  }
+  return { fanout, incoming, bitEnd, bitThread, endWidths };
+}
+
+export interface SplitterParams {
+  end0X: number; end0Y: number; ddx: number; ddy: number;
+  endSpineDx: number; endSpineDy: number;
+  spine0X: number; spine0Y: number; spine1X: number; spine1Y: number;
+  textAngle: number; halign: number; valign: number; justify: number;
+}
+
+/** SplitterParameters constructor (circuit/SplitterParameters.java). */
+export function splitterParams(attrs: Record<string, AttrValue>): SplitterParams {
+  const appear = attrStr(attrs, 'appear', 'left');
+  const fanout = splitterInfo(attrs).fanout;
+  const facing = facingOf(attrs);
+  const justify = appear === 'center' || appear === 'legacy' ? 0 : appear === 'right' ? 1 : -1;
+  const width = 20;
+  const offs = 6;
+  if (facing === 'north' || facing === 'south') {
+    const m = facing === 'north' ? 1 : -1;
+    return {
+      end0X: justify === 0 ? 10 * (Math.floor((fanout + 1) / 2) - 1) : m * justify < 0 ? -10 : 10 * fanout,
+      end0Y: -m * width,
+      ddx: -10, ddy: 0,
+      endSpineDx: 0, endSpineDy: m * (width - offs),
+      spine0X: m * justify * (10 * fanout - 1), spine0Y: -m * offs,
+      spine1X: m * justify * offs, spine1Y: -m * offs,
+      textAngle: 90,
+      halign: m > 0 ? H_RIGHT : H_LEFT,
+      valign: m * justify <= 0 ? V_BASELINE : V_TOP,
+      justify,
+    };
+  }
+  const m = facing === 'west' ? -1 : 1;
+  return {
+    end0X: m * width,
+    end0Y: justify === 0 ? -10 * Math.floor(fanout / 2) : m * justify > 0 ? 10 : -10 * fanout,
+    ddx: 0, ddy: 10,
+    endSpineDx: -m * (width - offs), endSpineDy: 0,
+    spine0X: m * offs, spine0Y: m * justify * (10 * fanout - 1),
+    spine1X: m * offs, spine1Y: m * justify * offs,
+    textAngle: 0,
+    halign: m > 0 ? H_LEFT : H_RIGHT,
+    valign: m * justify < 0 ? V_TOP : V_BASELINE,
+    justify,
+  };
+}
+
+export function splitterEnds(attrs: Record<string, AttrValue>): { x: number; y: number }[] {
+  const info = splitterInfo(attrs);
+  const p = splitterParams(attrs);
+  const ends: { x: number; y: number }[] = [];
+  for (let i = 0; i < info.fanout; i++) ends.push({ x: p.end0X + i * p.ddx, y: p.end0Y + i * p.ddy });
+  return ends;
+}
+
+export function splitterBounds(attrs: Record<string, AttrValue>): Bounds {
+  const p = splitterParams(attrs);
+  const pts: { x: number; y: number }[] = [{ x: 0, y: 0 }, { x: p.spine0X, y: p.spine0Y }, { x: p.spine1X, y: p.spine1Y }];
+  for (const e of splitterEnds(attrs)) pts.push(e, { x: e.x + p.endSpineDx, y: e.y + p.endSpineDy });
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const pt of pts) {
+    x0 = Math.min(x0, pt.x); y0 = Math.min(y0, pt.y);
+    x1 = Math.max(x1, pt.x); y1 = Math.max(y1, pt.y);
+  }
+  return mkBounds(x0 - 3, y0 - 3, x1 - x0 + 6, y1 - y0 + 6);
+}
+
+// --- Tunnel -----------------------------------------------------------------
+
+export interface TunnelParams {
+  facing: Direction; labelX: number; labelY: number; halign: number; valign: number;
+}
+
+export function tunnelParams(attrs: Record<string, AttrValue>): TunnelParams {
+  const facing = facingOf(attrs, 'west');
+  const margin = 5; // ARROW_MARGIN
+  if (facing === 'north') return { facing, labelX: 0, labelY: margin, halign: H_CENTER, valign: V_TOP };
+  if (facing === 'south') return { facing, labelX: 0, labelY: -margin, halign: H_CENTER, valign: V_BOTTOM };
+  if (facing === 'east') return { facing, labelX: -margin, labelY: 0, halign: H_RIGHT, valign: V_CENTER_OVERALL };
+  return { facing, labelX: margin, labelY: 0, halign: H_LEFT, valign: V_CENTER_OVERALL };
+}
+
+/** Tunnel.getOffsetBounds (metrics estimated like Tunnel's own fallback). */
+export function tunnelBounds(attrs: Record<string, AttrValue>): Bounds {
+  const tp = tunnelParams(attrs);
+  const label = attrStr(attrs, 'label', '');
+  const font = parseFont(attrStr(attrs, 'labelfont', DEFAULT_FONT));
+  const ht = Math.max(1, Math.round(font.size));
+  const wd = Math.trunc((ht * label.length) / 2);
+  const minDim = 16 - 2 * 3; // ARROW_MIN_WIDTH - 2*MARGIN
+  const bw = Math.max(minDim, wd);
+  const bh = Math.max(minDim, ht);
+  let bx: number;
+  let by: number;
+  if (tp.halign === H_LEFT) bx = tp.labelX;
+  else if (tp.halign === H_RIGHT) bx = tp.labelX - bw;
+  else bx = tp.labelX - Math.trunc(bw / 2);
+  if (tp.valign === V_TOP) by = tp.labelY;
+  else if (tp.valign === V_BOTTOM) by = tp.labelY - bh;
+  else by = tp.labelY - Math.trunc(bh / 2);
+  return mkBounds(bx - 3, by - 3, bw + 6, bh + 6);
+}
+
+// --- Transistor / TransmissionGate geometry ---------------------------------
+
+function transVec(facing: Direction): { dx: number; dy: number } {
+  switch (facing) {
+    case 'north': return { dx: 0, dy: 1 };
+    case 'east': return { dx: -1, dy: 0 };
+    case 'south': return { dx: 0, dy: -1 };
+    default: return { dx: 1, dy: 0 };
+  }
+}
+
+function gateFlip(attrs: Record<string, AttrValue>): boolean {
+  const facing = facingOf(attrs);
+  const tl = attrStr(attrs, 'gate', 'tl') === 'tl';
+  return (facing === 'south' || facing === 'west') === tl;
+}
+
+function transistorCenter(attrs: Record<string, AttrValue>): Loc {
+  return translateDir(0, 0, facingOf(attrs), -20);
+}
+
+function diamondContains(attrs: Record<string, AttrValue>, lx: number, ly: number): boolean {
+  const c = transistorCenter(attrs);
+  return Math.abs(lx - c.x) + Math.abs(ly - c.y) < 24;
+}
+
+// --- Plexers geometry ---------------------------------------------------------
+
+export function plexersContains(
+  facing: Direction, bds: Bounds, lx: number, ly: number,
+): boolean {
+  if (!(lx >= bds.x - 1 && lx < bds.x + bds.w + 1 && ly >= bds.y - 1 && ly < bds.y + bds.h + 1)) return false;
+  const x0 = bds.x, x1 = bds.x + bds.w, y0 = bds.y, y1 = bds.y + bds.h;
+  if (facing === 'north' || facing === 'south') {
+    if (lx < x0 + 5 || lx > x1 - 5) return facing === 'south' ? ly < y0 + 5 : ly > y1 - 5;
+    return true;
+  }
+  if (ly < y0 + 5 || ly > y1 - 5) return facing === 'east' ? lx < x0 + 5 : lx > x1 - 5;
+  return true;
+}
+
+function rotateEast(b: Bounds, facing: Direction): Bounds {
+  return rotateBounds(b, 'east', facing, 0, 0);
+}
+
+function muxBounds(attrs: Record<string, AttrValue>): Bounds {
+  const inputs = 1 << clampWidth(attrNum(attrs, 'select', 1));
+  const dir = facingOf(attrs);
+  if (inputs === 2) return rotateEast(mkBounds(-30, -20, 30, 40), dir);
+  const offs = -(Math.floor(inputs / 2)) * 10 - 10;
+  return rotateEast(mkBounds(-40, offs, 40, inputs * 10 + 20), dir);
+}
+
+function demuxBounds(attrs: Record<string, AttrValue>): Bounds {
+  const outputs = 1 << clampWidth(attrNum(attrs, 'select', 1));
+  const dir = facingOf(attrs);
+  const bds = outputs === 2 ? mkBounds(0, -20, 30, 40) : mkBounds(0, -(Math.floor(outputs / 2)) * 10 - 10, 40, outputs * 10 + 20);
+  return rotateEast(bds, dir);
+}
+
+function decoderBounds(attrs: Record<string, AttrValue>): Bounds {
+  const facing = facingOf(attrs);
+  const outputs = 1 << clampWidth(attrNum(attrs, 'select', 1));
+  let reversed = facing === 'west' || facing === 'north';
+  if (attrStr(attrs, 'selloc', 'bl') === 'tr') reversed = !reversed;
+  const bds = outputs === 2
+    ? mkBounds(-20, reversed ? 0 : -40, 30, 40)
+    : mkBounds(-20, reversed ? -10 : -(outputs * 10 + 10), 40, outputs * 10 + 20);
+  return rotateEast(bds, facing);
+}
+
+function selMultOf(attrs: Record<string, AttrValue>): number {
+  return attrStr(attrs, 'selloc', 'bl') === 'bl' ? 1 : -1;
+}
+
+function muxPorts(attrs: Record<string, AttrValue>): PortDef[] {
+  const dir = facingOf(attrs);
+  const dataW = widthOf(attrs);
+  const selW = clampWidth(attrNum(attrs, 'select', 1));
+  const enable = attrBool(attrs, 'enable', true);
+  const selMult = selMultOf(attrs);
+  const inputs = 1 << selW;
+  const ports: PortDef[] = [];
+  let sel: Loc;
+  if (inputs === 2) {
+    let end0: Loc, end1: Loc;
+    if (dir === 'west') { end0 = { x: 30, y: -10 }; end1 = { x: 30, y: 10 }; sel = { x: 20, y: selMult * 20 }; }
+    else if (dir === 'north') { end0 = { x: -10, y: 30 }; end1 = { x: 10, y: 30 }; sel = { x: selMult * -20, y: 20 }; }
+    else if (dir === 'south') { end0 = { x: -10, y: -30 }; end1 = { x: 10, y: -30 }; sel = { x: selMult * -20, y: -20 }; }
+    else { end0 = { x: -30, y: -10 }; end1 = { x: -30, y: 10 }; sel = { x: -20, y: selMult * 20 }; }
+    ports.push({ index: 0, dx: end0.x, dy: end0.y, width: dataW, kind: 'input' });
+    ports.push({ index: 1, dx: end1.x, dy: end1.y, width: dataW, kind: 'input' });
+  } else {
+    let dx = -(Math.floor(inputs / 2)) * 10;
+    let dy = dx;
+    let ddx = 10, ddy = 10;
+    if (dir === 'west') { dx = 40; ddx = 0; sel = { x: 20, y: selMult * (dy + 10 * inputs) }; }
+    else if (dir === 'north') { dy = 40; ddy = 0; sel = { x: selMult * dx, y: 20 }; }
+    else if (dir === 'south') { dy = -40; ddy = 0; sel = { x: selMult * dx, y: -20 }; }
+    else { dx = -40; ddx = 0; sel = { x: -20, y: selMult * (dy + 10 * inputs) }; }
+    for (let i = 0; i < inputs; i++) {
+      ports.push({ index: i, dx, dy, width: dataW, kind: 'input' });
+      dx += ddx; dy += ddy;
+    }
+  }
+  const en = translateDir(sel!.x, sel!.y, dir, 10);
+  ports.push({ index: inputs, dx: sel!.x, dy: sel!.y, width: selW, kind: 'input' });
+  if (enable) ports.push({ index: inputs + 1, dx: en.x, dy: en.y, width: 1, kind: 'input' });
+  ports.push({ index: ports.length, dx: 0, dy: 0, width: dataW, kind: 'output' });
+  return ports;
+}
+
+function demuxPorts(attrs: Record<string, AttrValue>): PortDef[] {
+  const facing = facingOf(attrs);
+  const dataW = widthOf(attrs);
+  const selW = clampWidth(attrNum(attrs, 'select', 1));
+  const enable = attrBool(attrs, 'enable', true);
+  const selMult = selMultOf(attrs);
+  const outputs = 1 << selW;
+  const ports: PortDef[] = [];
+  let sel: Loc;
+  if (outputs === 2) {
+    let end0: Loc, end1: Loc;
+    if (facing === 'west') { end0 = { x: -30, y: -10 }; end1 = { x: -30, y: 10 }; sel = { x: -20, y: selMult * 20 }; }
+    else if (facing === 'north') { end0 = { x: -10, y: -30 }; end1 = { x: 10, y: -30 }; sel = { x: selMult * -20, y: -20 }; }
+    else if (facing === 'south') { end0 = { x: -10, y: 30 }; end1 = { x: 10, y: 30 }; sel = { x: selMult * -20, y: 20 }; }
+    else { end0 = { x: 30, y: -10 }; end1 = { x: 30, y: 10 }; sel = { x: 20, y: selMult * 20 }; }
+    ports.push({ index: 0, dx: end0.x, dy: end0.y, width: dataW, kind: 'output' });
+    ports.push({ index: 1, dx: end1.x, dy: end1.y, width: dataW, kind: 'output' });
+  } else {
+    let dx = -(Math.floor(outputs / 2)) * 10;
+    let dy = dx;
+    let ddx = 10, ddy = 10;
+    if (facing === 'west') { dx = -40; ddx = 0; sel = { x: -20, y: selMult * (dy + 10 * outputs) }; }
+    else if (facing === 'north') { dy = -40; ddy = 0; sel = { x: selMult * dx, y: -20 }; }
+    else if (facing === 'south') { dy = 40; ddy = 0; sel = { x: selMult * dx, y: 20 }; }
+    else { dx = 40; ddx = 0; sel = { x: 20, y: selMult * (dy + 10 * outputs) }; }
+    for (let i = 0; i < outputs; i++) {
+      ports.push({ index: i, dx, dy, width: dataW, kind: 'output' });
+      dx += ddx; dy += ddy;
+    }
+  }
+  const en = translateDir(sel!.x, sel!.y, facing, -10);
+  ports.push({ index: outputs, dx: sel!.x, dy: sel!.y, width: selW, kind: 'input' });
+  if (enable) ports.push({ index: outputs + 1, dx: en.x, dy: en.y, width: 1, kind: 'input' });
+  ports.push({ index: ports.length, dx: 0, dy: 0, width: dataW, kind: 'input' });
+  return ports;
+}
+
+function decoderPorts(attrs: Record<string, AttrValue>): PortDef[] {
+  const facing = facingOf(attrs);
+  const topRight = attrStr(attrs, 'selloc', 'bl') === 'tr';
+  const selW = clampWidth(attrNum(attrs, 'select', 1));
+  const enable = attrBool(attrs, 'enable', true);
+  const outputs = 1 << selW;
+  const ports: PortDef[] = [];
+  if (outputs === 2) {
+    let end0: Loc, end1: Loc;
+    if (facing === 'north' || facing === 'south') {
+      const y = facing === 'north' ? -10 : 10;
+      if (topRight) { end0 = { x: -30, y }; end1 = { x: -10, y }; }
+      else { end0 = { x: 10, y }; end1 = { x: 30, y }; }
+    } else {
+      const x = facing === 'west' ? -10 : 10;
+      if (topRight) { end0 = { x, y: 10 }; end1 = { x, y: 30 }; }
+      else { end0 = { x, y: -30 }; end1 = { x, y: -10 }; }
+    }
+    ports.push({ index: 0, dx: end0.x, dy: end0.y, width: 1, kind: 'output' });
+    ports.push({ index: 1, dx: end1.x, dy: end1.y, width: 1, kind: 'output' });
+  } else {
+    let dx = 0, dy = 0, ddx = 0, ddy = 0;
+    if (facing === 'north' || facing === 'south') {
+      dy = facing === 'north' ? -20 : 20; ddy = 0;
+      dx = topRight ? -10 * outputs : 0; ddx = 10;
+    } else {
+      dx = facing === 'west' ? -20 : 20; ddx = 0;
+      dy = topRight ? 0 : -10 * outputs; ddy = 10;
+    }
+    for (let i = 0; i < outputs; i++) {
+      ports.push({ index: i, dx, dy, width: 1, kind: 'output' });
+      dx += ddx; dy += ddy;
+    }
+  }
+  const en = translateDir(0, 0, facing, -10);
+  ports.push({ index: outputs, dx: 0, dy: 0, width: selW, kind: 'input' });
+  if (enable) ports.push({ index: outputs + 1, dx: en.x, dy: en.y, width: 1, kind: 'input' });
+  return ports;
+}
+
+/** BitSelector select width (BitSelector.updatePorts). */
+export function bitSelectorSelectBits(attrs: Record<string, AttrValue>): number {
+  const data = clampWidth(attrNum(attrs, 'width', 8));
+  const group = clampWidth(attrNum(attrs, 'group', 1));
+  let groups = Math.ceil(data / group) - 1;
+  let bits = 1;
+  if (groups > 0) {
+    while (groups !== 1) { groups >>= 1; bits++; }
+  }
+  return bits;
+}
+
+function bitSelectorPorts(attrs: Record<string, AttrValue>): PortDef[] {
+  const facing = facingOf(attrs);
+  const dataW = clampWidth(attrNum(attrs, 'width', 8));
+  const groupW = clampWidth(attrNum(attrs, 'group', 1));
+  let inPt: Loc, selPt: Loc;
+  if (facing === 'west') { inPt = { x: 30, y: 0 }; selPt = { x: 10, y: 10 }; }
+  else if (facing === 'north') { inPt = { x: 0, y: 30 }; selPt = { x: -10, y: 10 }; }
+  else if (facing === 'south') { inPt = { x: 0, y: -30 }; selPt = { x: -10, y: -10 }; }
+  else { inPt = { x: -30, y: 0 }; selPt = { x: -10, y: 10 }; }
+  return [
+    { index: 0, dx: 0, dy: 0, width: groupW, kind: 'output' },
+    { index: 1, dx: inPt.x, dy: inPt.y, width: dataW, kind: 'input' },
+    { index: 2, dx: selPt.x, dy: selPt.y, width: bitSelectorSelectBits(attrs), kind: 'input' },
+  ];
+}
+
+// --- Controlled Buffer / Inverter ------------------------------------------
+
+export const CONTROLLED_SIZE_OPTIONS: AttrOption[] = [opt('20', 'Narrow'), opt('30', 'Wide')];
+
+export function controlledBounds(attrs: Record<string, AttrValue>, isInverter: boolean): Bounds {
+  let w = 20;
+  if (isInverter && attrStr(attrs, 'size', '30') !== '20') w = 30;
+  const facing = facingOf(attrs);
+  if (facing === 'north') return mkBounds(-10, 0, 20, w);
+  if (facing === 'south') return mkBounds(-10, -w, 20, w);
+  if (facing === 'west') return mkBounds(0, -10, w, 20);
+  return mkBounds(-w, -10, w, 20);
+}
+
+function controlledPorts(attrs: Record<string, AttrValue>, isInverter: boolean): PortDef[] {
+  const facing = facingOf(attrs);
+  const bds = controlledBounds(attrs, isInverter);
+  const d = Math.max(bds.w, bds.h) - 20;
+  const rev = oppositeDir(facing);
+  const loc1 = translateDir(0, 0, rev, 20 + d);
+  const leftHanded = attrStr(attrs, 'control', 'right') === 'left';
+  const loc2 = translateDir(0, 0, rev, 10 + d, leftHanded ? 10 : -10);
+  const w = widthOf(attrs);
+  return [
+    { index: 0, dx: 0, dy: 0, width: w, kind: 'output' },
+    { index: 1, dx: loc1.x, dy: loc1.y, width: w, kind: 'input' },
+    { index: 2, dx: loc2.x, dy: loc2.y, width: 1, kind: 'input' },
+  ];
+}
+
+// --- Memory helpers -----------------------------------------------------------
+
+export function memDisplayColumns(addrBits: number, dataBits: number): number {
+  if (addrBits <= 12) {
+    if (dataBits <= 8) return dataBits <= 4 ? 8 : 4;
+    return dataBits <= 16 ? 2 : 1;
+  }
+  return dataBits <= 8 ? 2 : 1;
+}
+
+export function memAddrBits(attrs: Record<string, AttrValue>): number {
+  return Math.max(2, Math.min(24, Math.round(attrNum(attrs, 'addrWidth', 8))));
+}
+export function memDataBits(attrs: Record<string, AttrValue>): number {
+  return clampWidth(attrNum(attrs, 'dataWidth', 8));
+}
+
+const A_ADDR_WIDTH: AttrDef = { name: 'addrWidth', label: 'Address Bit Width', kind: 'bitwidth', default: 8, min: 2, max: 24 };
+const A_DATA_WIDTH: AttrDef = { name: 'dataWidth', label: 'Data Bit Width', kind: 'bitwidth', default: 8, min: 1, max: 32 };
+
+function ramRomPorts(attrs: Record<string, AttrValue>, isRam: boolean): PortDef[] {
+  const aw = memAddrBits(attrs);
+  const dw = memDataBits(attrs);
+  const ports: PortDef[] = [
+    { index: 0, dx: 0, dy: 0, width: dw, kind: 'inout' },
+    { index: 1, dx: -140, dy: 0, width: aw, kind: 'input' },
+    { index: 2, dx: -90, dy: 40, width: 1, kind: 'input' },
+  ];
+  if (!isRam) return ports;
+  const bus = attrStr(attrs, 'bus', 'combined');
+  ports.push({ index: 3, dx: -50, dy: 40, width: 1, kind: 'input' }); // OE
+  ports.push({ index: 4, dx: -30, dy: 40, width: 1, kind: 'input' }); // CLR
+  if (bus !== 'asynch') ports.push({ index: 5, dx: -70, dy: 40, width: 1, kind: 'input' }); // CLK
+  if (bus === 'separate') {
+    ports.push({ index: 6, dx: -110, dy: 40, width: 1, kind: 'input' }); // WE
+    ports.push({ index: 7, dx: -140, dy: 20, width: dw, kind: 'input' }); // DIN
+  }
+  return ports;
+}
+
+// --- I/O helpers --------------------------------------------------------------
+
+export interface SegRect { x: number; y: number; w: number; h: number }
+
+/** SevenSegment.SEGMENTS (relative to bounds.x+5, bounds.y) */
+export const SEVEN_SEGMENTS: SegRect[] = [
+  { x: 3, y: 8, w: 19, h: 4 },
+  { x: 23, y: 10, w: 4, h: 19 },
+  { x: 23, y: 30, w: 4, h: 19 },
+  { x: 3, y: 47, w: 19, h: 4 },
+  { x: -2, y: 30, w: 4, h: 19 },
+  { x: -2, y: 10, w: 4, h: 19 },
+  { x: 3, y: 28, w: 19, h: 4 },
+];
+
+/** HexDigit.propagate: map a 4-bit value (or -1 for unknown) + dp to the 8-bit segment summary. */
+export function hexDigitSummary(value: number, dp: boolean): number {
+  let segs: number;
+  switch (value) {
+    case 0: segs = 0x1110111; break;
+    case 1: segs = 0x0000011; break;
+    case 2: segs = 0x0111110; break;
+    case 3: segs = 0x0011111; break;
+    case 4: segs = 0x1001011; break;
+    case 5: segs = 0x1011101; break;
+    case 6: segs = 0x1111101; break;
+    case 7: segs = 0x0010011; break;
+    case 8: segs = 0x1111111; break;
+    case 9: segs = 0x1011011; break;
+    case 10: segs = 0x1111011; break;
+    case 11: segs = 0x1101101; break;
+    case 12: segs = 0x1110100; break;
+    case 13: segs = 0x0101111; break;
+    case 14: segs = 0x1111100; break;
+    case 15: segs = 0x1111000; break;
+    default: segs = 0x0001000; break;
+  }
+  let summary = 0;
+  if ((segs & 0x1) !== 0) summary |= 4;
+  if ((segs & 0x10) !== 0) summary |= 2;
+  if ((segs & 0x100) !== 0) summary |= 8;
+  if ((segs & 0x1000) !== 0) summary |= 64;
+  if ((segs & 0x10000) !== 0) summary |= 1;
+  if ((segs & 0x100000) !== 0) summary |= 16;
+  if ((segs & 0x1000000) !== 0) summary |= 32;
+  if (dp) summary |= 128;
+  return summary;
+}
+
+export function dotMatrixRows(attrs: Record<string, AttrValue>): number {
+  return Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'matrixrows', 7))));
+}
+export function dotMatrixCols(attrs: Record<string, AttrValue>): number {
+  return Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'matrixcols', 5))));
+}
+
+function dotMatrixBounds(attrs: Record<string, AttrValue>): Bounds {
+  const type = attrStr(attrs, 'inputtype', 'column');
+  const rows = dotMatrixRows(attrs);
+  const cols = dotMatrixCols(attrs);
+  if (type === 'column') return mkBounds(-5, -10 * rows, 10 * cols, 10 * rows);
+  if (type === 'row') return mkBounds(0, -5, 10 * cols, 10 * rows);
+  if (rows === 1) return mkBounds(0, -5, 10 * cols, 10 * rows);
+  return mkBounds(0, -5 * rows + 5, 10 * cols, 10 * rows);
+}
+
+function dotMatrixPorts(attrs: Record<string, AttrValue>): PortDef[] {
+  const type = attrStr(attrs, 'inputtype', 'column');
+  const rows = dotMatrixRows(attrs);
+  const cols = dotMatrixCols(attrs);
+  const ports: PortDef[] = [];
+  if (type === 'column') {
+    for (let i = 0; i < cols; i++) ports.push({ index: i, dx: 10 * i, dy: 0, width: rows, kind: 'input' });
+  } else if (type === 'row') {
+    for (let i = 0; i < rows; i++) ports.push({ index: i, dx: 0, dy: 10 * i, width: cols, kind: 'input' });
+  } else if (rows <= 1) {
+    ports.push({ index: 0, dx: 0, dy: 0, width: cols, kind: 'input' });
+  } else if (cols <= 1) {
+    ports.push({ index: 0, dx: 0, dy: 0, width: rows, kind: 'input' });
+  } else {
+    ports.push({ index: 0, dx: 0, dy: 0, width: cols, kind: 'input' });
+    ports.push({ index: 1, dx: 0, dy: 10, width: rows, kind: 'input' });
+  }
+  return ports;
+}
+
+function ttyBounds(attrs: Record<string, AttrValue>): Bounds {
+  const rows = Math.max(1, Math.min(48, Math.round(attrNum(attrs, 'rows', 8))));
+  const cols = Math.max(1, Math.min(120, Math.round(attrNum(attrs, 'cols', 32))));
+  const width = Math.max(30, 10 + cols * 7);
+  const height = Math.max(30, 10 + rows * 15);
+  return mkBounds(0, 10 - height, width, height);
+}
+
+// ---------------------------------------------------------------------------
+// M2 CompDef factories
+// ---------------------------------------------------------------------------
+
+function makeSplitterDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    A_FACING,
+    { name: 'fanout', label: 'Fan Out', kind: 'int', default: 2, min: 1, max: 32 },
+    { name: 'incoming', label: 'Bit Width In', kind: 'bitwidth', default: 2, min: 1, max: 32 },
+    {
+      name: 'appear', label: 'Appearance', kind: 'option', default: 'left',
+      options: [opt('left', 'Left-handed'), opt('right', 'Right-handed'), opt('center', 'Centered'), opt('legacy', 'Legacy')],
+    },
+  ];
+  const defaults: Record<string, AttrValue> = { facing: 'east', fanout: 2, incoming: 2, appear: 'left', bit0: 1, bit1: 2 };
+  const def: CompDef = {
+    lib: LIB_WIRING, name: 'Splitter', kind: 'splitter', tool: 'splitter',
+    baseAttrs, defaults,
+    getAttrs(attrs) {
+      const list = baseAttrs.slice();
+      const info = splitterInfo(attrs);
+      const dist = computeDistribution(info.fanout, info.incoming, 1);
+      const facing = facingOf(attrs);
+      const isVertical = facing === 'east' || facing === 'west';
+      for (let i = 0; i < info.incoming; i++) {
+        const options: AttrOption[] = [opt('none', 'None')];
+        for (let e = 0; e < info.fanout; e++) {
+          const d = e;
+          let lab = `${d}`;
+          let noteDir: string | null = null;
+          if (d === 0) noteDir = isVertical ? 'East' : 'North';
+          else if (e === info.fanout - 1) noteDir = isVertical ? 'West' : 'South';
+          if (noteDir) lab += ` (${noteDir})`;
+          options.push(opt(String(d), lab));
+        }
+        list.push({ name: `bit${i}`, label: `Bit ${i}`, kind: 'bitout', default: dist[i], options });
+      }
+      return list;
+    },
+    bounds(attrs) { return splitterBounds(attrs); },
+    ports(attrs) {
+      const info = splitterInfo(attrs);
+      const p = splitterParams(attrs);
+      const ports: PortDef[] = [{ index: 0, dx: 0, dy: 0, width: info.incoming, kind: 'inout' }];
+      for (let i = 0; i < info.fanout; i++) {
+        const w = info.endWidths[i];
+        ports.push({
+          index: i + 1, dx: p.end0X + i * p.ddx, dy: p.end0Y + i * p.ddy,
+          width: w > 0 ? w : null, kind: 'inout',
+        });
+      }
+      return ports;
+    },
+    label: () => null,
+    contains(attrs, lx, ly) {
+      const bds = splitterBounds(attrs);
+      if (!boundsContains(bds, lx, ly)) return false;
+      const facing = facingOf(attrs);
+      const manhattan = Math.abs(lx) + Math.abs(ly);
+      if (facing === 'east' || facing === 'west') return Math.abs(lx) > 5 || manhattan <= 5;
+      return Math.abs(ly) > 5 || manhattan <= 5;
+    },
+  };
+  return def;
+}
+
+function makeTunnelDef(): CompDef {
+  const baseAttrs: AttrDef[] = [A_FACING_WEST, A_WIDTH, A_LABEL, A_LABEL_FONT];
+  return {
+    lib: LIB_WIRING, name: 'Tunnel', kind: 'tunnel', tool: 'tunnel',
+    baseAttrs,
+    defaults: { facing: 'west', width: 1, label: '', labelfont: DEFAULT_FONT },
+    getAttrs: () => baseAttrs,
+    bounds: tunnelBounds,
+    ports(attrs) {
+      return [{ index: 0, dx: 0, dy: 0, width: widthOf(attrs), kind: 'inout' }];
+    },
+    label(attrs) {
+      const text = attrStr(attrs, 'label', '');
+      if (!text) return null;
+      const tp = tunnelParams(attrs);
+      return {
+        text, x: tp.labelX, y: tp.labelY, halign: tp.halign, valign: tp.valign,
+        font: attrStr(attrs, 'labelfont', DEFAULT_FONT) || DEFAULT_FONT, color: '#000000',
+      };
+    },
+  };
+}
+
+function makeTransistorDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    {
+      name: 'type', label: 'Type', kind: 'option', default: 'p',
+      options: [opt('p', 'P-Type'), opt('n', 'N-Type')],
+    },
+    A_FACING, A_GATE_LOC, widthAttr(1),
+  ];
+  return {
+    lib: LIB_WIRING, name: 'Transistor', kind: 'transistor', tool: 'transistor',
+    baseAttrs,
+    defaults: { type: 'p', facing: 'east', gate: 'tl', width: 1 },
+    getAttrs: () => baseAttrs,
+    bounds(attrs) {
+      const facing = facingOf(attrs);
+      const delta = attrStr(attrs, 'gate', 'tl') === 'tl' ? -20 : 0;
+      if (facing === 'north') return mkBounds(delta, 0, 20, 40);
+      if (facing === 'south') return mkBounds(delta, -40, 20, 40);
+      if (facing === 'west') return mkBounds(0, delta, 40, 20);
+      return mkBounds(-40, delta, 40, 20);
+    },
+    ports(attrs) {
+      const facing = facingOf(attrs);
+      const { dx, dy } = transVec(facing);
+      const flip = gateFlip(attrs);
+      const gatePort = flip
+        ? { x: 20 * (dx + dy), y: 20 * (-dx + dy) }
+        : { x: 20 * (dx - dy), y: 20 * (dx + dy) };
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: 0, dy: 0, width: w, kind: 'output' },
+        { index: 1, dx: 40 * dx, dy: 40 * dy, width: w, kind: 'input' },
+        { index: 2, dx: gatePort.x, dy: gatePort.y, width: 1, kind: 'input' },
+      ];
+    },
+    label: () => null,
+    contains(attrs, lx, ly) {
+      const bds = this.bounds(attrs);
+      if (!boundsContains(bds, lx, ly)) return false;
+      return diamondContains(attrs, lx, ly);
+    },
+  };
+}
+
+function makeTransmissionDef(): CompDef {
+  const baseAttrs: AttrDef[] = [A_FACING, A_GATE_LOC, widthAttr(1)];
+  return {
+    lib: LIB_WIRING, name: 'Transmission Gate', kind: 'transmission', tool: 'transmission',
+    baseAttrs,
+    defaults: { facing: 'east', gate: 'tl', width: 1 },
+    getAttrs: () => baseAttrs,
+    bounds(attrs) {
+      return rotateBounds(mkBounds(0, -20, 40, 40), 'west', facingOf(attrs), 0, 0);
+    },
+    ports(attrs) {
+      const facing = facingOf(attrs);
+      const { dx, dy } = transVec(facing);
+      const flip = gateFlip(attrs);
+      const portA = { x: 20 * (dx - dy), y: 20 * (dx + dy) };
+      const portB = { x: 20 * (dx + dy), y: 20 * (-dx + dy) };
+      const w = widthOf(attrs);
+      const gate0 = flip ? portB : portA;
+      const gate1 = flip ? portA : portB;
+      return [
+        { index: 0, dx: 0, dy: 0, width: w, kind: 'output' },
+        { index: 1, dx: 40 * dx, dy: 40 * dy, width: w, kind: 'input' },
+        { index: 2, dx: gate0.x, dy: gate0.y, width: 1, kind: 'input' },
+        { index: 3, dx: gate1.x, dy: gate1.y, width: 1, kind: 'input' },
+      ];
+    },
+    label: () => null,
+    contains(attrs, lx, ly) {
+      const bds = this.bounds(attrs);
+      if (!boundsContains(bds, lx, ly)) return false;
+      return diamondContains(attrs, lx, ly);
+    },
+  };
+}
+
+function makeBitExtenderDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    { name: 'in_width', label: 'Bit Width In', kind: 'bitwidth', default: 8, min: 1, max: 32 },
+    { name: 'out_width', label: 'Bit Width Out', kind: 'bitwidth', default: 16, min: 1, max: 32 },
+    {
+      name: 'type', label: 'Extension Type', kind: 'option', default: 'zero',
+      options: [opt('zero', 'Zero'), opt('one', 'One'), opt('sign', 'Sign'), opt('input', 'Input')],
+    },
+  ];
+  return {
+    lib: LIB_WIRING, name: 'Bit Extender', kind: 'bitextender', tool: 'bitextender',
+    baseAttrs,
+    defaults: { in_width: 8, out_width: 16, type: 'zero' },
+    getAttrs: () => baseAttrs,
+    bounds: () => mkBounds(-40, -20, 40, 40),
+    ports(attrs) {
+      const ports: PortDef[] = [
+        { index: 0, dx: 0, dy: 0, width: clampWidth(attrNum(attrs, 'out_width', 16)), kind: 'output' },
+        { index: 1, dx: -40, dy: 0, width: clampWidth(attrNum(attrs, 'in_width', 8)), kind: 'input' },
+      ];
+      if (attrStr(attrs, 'type', 'zero') === 'input') {
+        ports.push({ index: 2, dx: -20, dy: -20, width: 1, kind: 'input' });
+      }
+      return ports;
+    },
+    label: () => null,
+  };
+}
+
+function makeControlledDef(isInverter: boolean): CompDef {
+  const name = isInverter ? 'Controlled Inverter' : 'Controlled Buffer';
+  const tool: ToolId = isInverter ? 'controlled-inverter' : 'controlled-buffer';
+  const controlAttr: AttrDef = {
+    name: 'control', label: 'Control Line Location', kind: 'option', default: 'right',
+    options: [opt('right', 'Right-Handed'), opt('left', 'Left-Handed')],
+  };
+  const sizeAttr: AttrDef = { name: 'size', label: 'Gate Size', kind: 'option', default: '30', options: CONTROLLED_SIZE_OPTIONS };
+  const baseAttrs: AttrDef[] = isInverter
+    ? [A_FACING, widthAttr(1), sizeAttr, controlAttr, A_LABEL, A_LABEL_FONT]
+    : [A_FACING, widthAttr(1), controlAttr, A_LABEL, A_LABEL_FONT];
+  const defaults: Record<string, AttrValue> = { facing: 'east', width: 1, control: 'right', label: '', labelfont: DEFAULT_FONT };
+  if (isInverter) defaults.size = '30';
+  return {
+    lib: LIB_GATES, name, kind: 'controlled', tool,
+    baseAttrs, defaults,
+    getAttrs: () => baseAttrs,
+    bounds(attrs) { return controlledBounds(attrs, isInverter); },
+    ports(attrs) { return controlledPorts(attrs, isInverter); },
+    label(attrs) { return notLikeLabel(attrs, controlledBounds(attrs, isInverter)); },
+  };
+}
+
+function makeMultiplexerDef(): CompDef {
+  const baseAttrs: AttrDef[] = [A_FACING, A_SELLOC, A_SELECT_BITS, widthAttr(1), A_DISABLED_OUT, A_ENABLE_PLEX];
+  return {
+    lib: LIB_PLEXERS, name: 'Multiplexer', kind: 'multiplexer', tool: 'multiplexer',
+    baseAttrs,
+    defaults: { facing: 'east', selloc: 'bl', select: 1, width: 1, disabled: 'Z', enable: true },
+    getAttrs: () => baseAttrs,
+    bounds: muxBounds,
+    ports: muxPorts,
+    label: () => null,
+    contains(attrs, lx, ly) { return plexersContains(facingOf(attrs), muxBounds(attrs), lx, ly); },
+  };
+}
+
+function makeDemultiplexerDef(): CompDef {
+  const baseAttrs: AttrDef[] = [A_FACING, A_SELLOC, A_SELECT_BITS, widthAttr(1), A_TRISTATE_PLEX, A_DISABLED_OUT, A_ENABLE_PLEX];
+  return {
+    lib: LIB_PLEXERS, name: 'Demultiplexer', kind: 'demultiplexer', tool: 'demultiplexer',
+    baseAttrs,
+    defaults: { facing: 'east', selloc: 'bl', select: 1, width: 1, tristate: false, disabled: 'Z', enable: true },
+    getAttrs: () => baseAttrs,
+    bounds: demuxBounds,
+    ports: demuxPorts,
+    label: () => null,
+    contains(attrs, lx, ly) {
+      return plexersContains(oppositeDir(facingOf(attrs)), demuxBounds(attrs), lx, ly);
+    },
+  };
+}
+
+function makeDecoderDef(): CompDef {
+  const baseAttrs: AttrDef[] = [A_FACING, A_SELLOC, A_SELECT_BITS, A_TRISTATE_PLEX, A_DISABLED_OUT, A_ENABLE_PLEX];
+  return {
+    lib: LIB_PLEXERS, name: 'Decoder', kind: 'decoder', tool: 'decoder',
+    baseAttrs,
+    defaults: { facing: 'east', selloc: 'bl', select: 1, tristate: false, disabled: 'Z', enable: true },
+    getAttrs: () => baseAttrs,
+    bounds: decoderBounds,
+    ports: decoderPorts,
+    label: () => null,
+    contains(attrs, lx, ly) {
+      return plexersContains(oppositeDir(facingOf(attrs)), decoderBounds(attrs), lx, ly);
+    },
+  };
+}
+
+function makePriorityEncoderDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    A_FACING,
+    { name: 'select', label: 'Select Bits', kind: 'bitwidth', default: 3, min: 1, max: 5 },
+    A_DISABLED_OUT,
+  ];
+  return {
+    lib: LIB_PLEXERS, name: 'Priority Encoder', kind: 'priority-encoder', tool: 'priority-encoder',
+    baseAttrs,
+    defaults: { facing: 'east', select: 3, disabled: 'Z' },
+    getAttrs: () => baseAttrs,
+    bounds(attrs) {
+      const dir = facingOf(attrs);
+      const inputs = 1 << clampWidth(attrNum(attrs, 'select', 3));
+      const offs = -5 * inputs;
+      const len = 10 * inputs + 10;
+      if (dir === 'north') return mkBounds(offs, 0, len, 40);
+      if (dir === 'south') return mkBounds(offs, -40, len, 40);
+      if (dir === 'west') return mkBounds(0, offs, 40, len);
+      return mkBounds(-40, offs, 40, len);
+    },
+    ports(attrs) {
+      const dir = facingOf(attrs);
+      const selW = clampWidth(attrNum(attrs, 'select', 3));
+      const n = 1 << selW;
+      const ports: PortDef[] = [];
+      if (dir === 'north' || dir === 'south') {
+        const x = -5 * n + 10;
+        const y = dir === 'north' ? 40 : -40;
+        for (let i = 0; i < n; i++) ports.push({ index: i, dx: x + 10 * i, dy: y, width: 1, kind: 'input' });
+        ports.push({ index: n, dx: 0, dy: 0, width: selW, kind: 'output' });
+        ports.push({ index: n + 1, dx: x + 10 * n, dy: y / 2, width: 1, kind: 'input' });
+        ports.push({ index: n + 2, dx: x - 10, dy: y / 2, width: 1, kind: 'output' });
+        ports.push({ index: n + 3, dx: 10, dy: 0, width: 1, kind: 'output' });
+      } else {
+        const x = dir === 'east' ? -40 : 40;
+        const y = -5 * n + 10;
+        for (let i = 0; i < n; i++) ports.push({ index: i, dx: x, dy: y + 10 * i, width: 1, kind: 'input' });
+        ports.push({ index: n, dx: 0, dy: 0, width: selW, kind: 'output' });
+        ports.push({ index: n + 1, dx: x / 2, dy: y + 10 * n, width: 1, kind: 'input' });
+        ports.push({ index: n + 2, dx: x / 2, dy: y - 10, width: 1, kind: 'output' });
+        ports.push({ index: n + 3, dx: 0, dy: 10, width: 1, kind: 'output' });
+      }
+      return ports;
+    },
+    label: () => null,
+  };
+}
+
+function makeBitSelectorDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    A_FACING,
+    { name: 'width', label: 'Data Bits', kind: 'bitwidth', default: 8, min: 1, max: 32 },
+    { name: 'group', label: 'Output Bits', kind: 'bitwidth', default: 1, min: 1, max: 32 },
+  ];
+  return {
+    lib: LIB_PLEXERS, name: 'BitSelector', kind: 'bit-selector', tool: 'bit-selector',
+    baseAttrs,
+    defaults: { facing: 'east', width: 8, group: 1 },
+    getAttrs: () => baseAttrs,
+    bounds(attrs) { return rotateEast(mkBounds(-30, -15, 30, 30), facingOf(attrs)); },
+    ports: bitSelectorPorts,
+    label: () => null,
+  };
+}
+
+function arithBounds(): Bounds { return mkBounds(-40, -20, 40, 40); }
+
+function makeAdderLikeDef(
+  name: string, kind: CompKind, tool: ToolId,
+  carryKind: 'in1' | 'width' | 'borrow',
+): CompDef {
+  const baseAttrs: AttrDef[] = [widthAttr(8)];
+  return {
+    lib: LIB_ARITH, name, kind, tool,
+    baseAttrs,
+    defaults: { width: 8 },
+    getAttrs: () => baseAttrs,
+    bounds: arithBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      const cw = carryKind === 'width' ? w : 1;
+      return [
+        { index: 0, dx: -40, dy: -10, width: w, kind: 'input' },
+        { index: 1, dx: -40, dy: 10, width: w, kind: 'input' },
+        { index: 2, dx: 0, dy: 0, width: w, kind: 'output' },
+        { index: 3, dx: -20, dy: -20, width: cw, kind: 'input' },
+        // Adder declares C_OUT as INPUT in Java (quirk); drive it as an output.
+        { index: 4, dx: -20, dy: 20, width: cw, kind: 'output' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+function makeDividerDef(): CompDef {
+  const baseAttrs: AttrDef[] = [widthAttr(8)];
+  return {
+    lib: LIB_ARITH, name: 'Divider', kind: 'divider', tool: 'divider',
+    baseAttrs, defaults: { width: 8 },
+    getAttrs: () => baseAttrs,
+    bounds: arithBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: -40, dy: -10, width: w, kind: 'input' },
+        { index: 1, dx: -40, dy: 10, width: w, kind: 'input' },
+        { index: 2, dx: 0, dy: 0, width: w, kind: 'output' },
+        { index: 3, dx: -20, dy: -20, width: w, kind: 'input' },
+        { index: 4, dx: -20, dy: 20, width: w, kind: 'output' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+function makeNegatorDef(): CompDef {
+  const baseAttrs: AttrDef[] = [widthAttr(8)];
+  return {
+    lib: LIB_ARITH, name: 'Negator', kind: 'negator', tool: 'negator',
+    baseAttrs, defaults: { width: 8 },
+    getAttrs: () => baseAttrs,
+    bounds: arithBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: -40, dy: 0, width: w, kind: 'input' },
+        { index: 1, dx: 0, dy: 0, width: w, kind: 'output' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+function makeComparatorDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    widthAttr(8),
+    {
+      name: 'mode', label: 'Numeric Type', kind: 'option', default: 'twosComplement',
+      options: [opt('twosComplement', "2's Complement"), opt('unsigned', 'Unsigned')],
+    },
+  ];
+  return {
+    lib: LIB_ARITH, name: 'Comparator', kind: 'comparator', tool: 'comparator',
+    baseAttrs,
+    defaults: { width: 8, mode: 'twosComplement' },
+    getAttrs: () => baseAttrs,
+    bounds: arithBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: -40, dy: -10, width: w, kind: 'input' },
+        { index: 1, dx: -40, dy: 10, width: w, kind: 'input' },
+        { index: 2, dx: 0, dy: -10, width: 1, kind: 'output' },
+        { index: 3, dx: 0, dy: 0, width: 1, kind: 'output' },
+        { index: 4, dx: 0, dy: 10, width: 1, kind: 'output' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+export function shifterDistanceBits(attrs: Record<string, AttrValue>): number {
+  const data = clampWidth(attrNum(attrs, 'width', 8));
+  let shift = 1;
+  while ((1 << shift) < data) shift++;
+  return shift;
+}
+
+function makeShifterDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    widthAttr(8),
+    {
+      name: 'shift', label: 'Shift Type', kind: 'option', default: 'll',
+      options: [
+        opt('ll', 'Logical Left'), opt('lr', 'Logical Right'), opt('ar', 'Arithmetic Right'),
+        opt('rl', 'Rotate Left'), opt('rr', 'Rotate Right'),
+      ],
+    },
+  ];
+  return {
+    lib: LIB_ARITH, name: 'Shifter', kind: 'shifter', tool: 'shifter',
+    baseAttrs,
+    defaults: { width: 8, shift: 'll' },
+    getAttrs: () => baseAttrs,
+    bounds: arithBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: -40, dy: -10, width: w, kind: 'input' },
+        { index: 1, dx: -40, dy: 10, width: shifterDistanceBits(attrs), kind: 'input' },
+        { index: 2, dx: 0, dy: 0, width: w, kind: 'output' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+export function bitAdderOutWidth(attrs: Record<string, AttrValue>): number {
+  const width = clampWidth(attrNum(attrs, 'width', 8));
+  const inputs = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'inputs', 1))));
+  let outBits = 1;
+  while ((1 << outBits) <= width * inputs) outBits++;
+  return outBits;
+}
+
+function makeBitAdderDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    widthAttr(8),
+    { name: 'inputs', label: 'Number Of Inputs', kind: 'int', default: 1, min: 1, max: 32 },
+  ];
+  return {
+    lib: LIB_ARITH, name: 'BitAdder', kind: 'bit-adder', tool: 'bit-adder',
+    baseAttrs,
+    defaults: { width: 8, inputs: 1 },
+    getAttrs: () => baseAttrs,
+    bounds(attrs) {
+      const inputs = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'inputs', 1))));
+      const h = Math.max(40, 10 * inputs);
+      const y = inputs < 4 ? 20 : Math.floor((inputs - 1) / 2) * 10 + 5;
+      return mkBounds(-40, -y, 40, h);
+    },
+    ports(attrs) {
+      const w = widthOf(attrs);
+      const inputs = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'inputs', 1))));
+      let y = 0;
+      let dy = 10;
+      switch (inputs) {
+        case 1: y = 0; break;
+        case 2: y = -10; dy = 20; break;
+        case 3: y = -10; break;
+        default: y = Math.floor((inputs - 1) / 2) * -10;
+      }
+      const ports: PortDef[] = [{ index: 0, dx: 0, dy: 0, width: bitAdderOutWidth(attrs), kind: 'output' }];
+      for (let i = 0; i < inputs; i++) {
+        ports.push({ index: i + 1, dx: -40, dy: y + i * dy, width: w, kind: 'input' });
+      }
+      return ports;
+    },
+    label: () => null,
+  };
+}
+
+export function bitFinderOutWidth(attrs: Record<string, AttrValue>): number {
+  const w = clampWidth(attrNum(attrs, 'width', 8));
+  let outBits = 1;
+  while ((1 << outBits) <= w - 1) outBits++;
+  return outBits;
+}
+
+function makeBitFinderDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    widthAttr(8),
+    {
+      name: 'type', label: 'Type', kind: 'option', default: 'low1',
+      options: [
+        opt('low1', 'Lowest-order 1'), opt('high1', 'Highest-order 1'),
+        opt('low0', 'Lowest-order 0'), opt('high0', 'Highest-order 0'),
+      ],
+    },
+  ];
+  return {
+    lib: LIB_ARITH, name: 'BitFinder', kind: 'bit-finder', tool: 'bit-finder',
+    baseAttrs,
+    defaults: { width: 8, type: 'low1' },
+    getAttrs: () => baseAttrs,
+    bounds: arithBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: -20, dy: 20, width: 1, kind: 'output' },
+        { index: 1, dx: 0, dy: 0, width: bitFinderOutWidth(attrs), kind: 'output' },
+        { index: 2, dx: -40, dy: 0, width: w, kind: 'input' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+function makeFlipFlopDef(
+  name: string, kind: CompKind, tool: ToolId,
+  numInputs: number, allowLevel: boolean, inputNames: string[],
+): CompDef {
+  const baseAttrs: AttrDef[] = [allowLevel ? A_TRIGGER : A_EDGE_TRIGGER, A_LABEL, A_LABEL_FONT];
+  return {
+    lib: LIB_MEMORY, name, kind, tool,
+    baseAttrs,
+    defaults: { trigger: 'rising', label: '', labelfont: DEFAULT_FONT },
+    getAttrs: () => baseAttrs,
+    bounds: () => mkBounds(-40, -10, 40, 40),
+    ports() {
+      const ports: PortDef[] = [];
+      if (numInputs === 1) {
+        ports.push({ index: 0, dx: -40, dy: 20, width: 1, kind: 'input' });
+        ports.push({ index: 1, dx: -40, dy: 0, width: 1, kind: 'input' });
+      } else {
+        ports.push({ index: 0, dx: -40, dy: 0, width: 1, kind: 'input' });
+        ports.push({ index: 1, dx: -40, dy: 20, width: 1, kind: 'input' });
+        ports.push({ index: 2, dx: -40, dy: 10, width: 1, kind: 'input' });
+      }
+      const n = numInputs;
+      ports.push({ index: n + 1, dx: 0, dy: 0, width: 1, kind: 'output' });
+      ports.push({ index: n + 2, dx: 0, dy: 20, width: 1, kind: 'output' });
+      ports.push({ index: n + 3, dx: -10, dy: 30, width: 1, kind: 'input' });
+      ports.push({ index: n + 4, dx: -30, dy: 30, width: 1, kind: 'input' });
+      ports.push({ index: n + 5, dx: -20, dy: 30, width: 1, kind: 'input' });
+      return ports;
+    },
+    label(attrs) { return labelTopCenter(attrs, -13); },
+  };
+}
+
+function regCounterBounds(): Bounds { return mkBounds(-30, -20, 30, 40); }
+
+function makeRegisterDef(): CompDef {
+  const baseAttrs: AttrDef[] = [widthAttr(8), A_TRIGGER, A_LABEL, A_LABEL_FONT];
+  return {
+    lib: LIB_MEMORY, name: 'Register', kind: 'register', tool: 'register',
+    baseAttrs,
+    defaults: { width: 8, trigger: 'rising', label: '', labelfont: DEFAULT_FONT },
+    getAttrs: () => baseAttrs,
+    bounds: regCounterBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: 0, dy: 0, width: w, kind: 'output' },
+        { index: 1, dx: -30, dy: 0, width: w, kind: 'input' },
+        { index: 2, dx: -20, dy: 20, width: 1, kind: 'input' },
+        { index: 3, dx: -10, dy: 20, width: 1, kind: 'input' },
+        { index: 4, dx: -30, dy: 10, width: 1, kind: 'input' },
+      ];
+    },
+    label(attrs) { return labelTopCenter(attrs, -23); },
+  };
+}
+
+function makeCounterDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    widthAttr(8),
+    { name: 'max', label: 'Maximum Value', kind: 'hexint', default: 255 },
+    {
+      name: 'ongoal', label: 'Action On Overflow', kind: 'option', default: 'wrap',
+      options: [
+        opt('wrap', 'Wrap around'), opt('stay', 'Stay at value'),
+        opt('continue', 'Continue counting'), opt('load', 'Load next value'),
+      ],
+    },
+    A_EDGE_TRIGGER, A_LABEL, A_LABEL_FONT,
+  ];
+  return {
+    lib: LIB_MEMORY, name: 'Counter', kind: 'counter', tool: 'counter',
+    baseAttrs,
+    defaults: { width: 8, max: 255, ongoal: 'wrap', trigger: 'rising', label: '', labelfont: DEFAULT_FONT },
+    getAttrs: () => baseAttrs,
+    bounds: regCounterBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: 0, dy: 0, width: w, kind: 'output' },
+        { index: 1, dx: -30, dy: 0, width: w, kind: 'input' },
+        { index: 2, dx: -20, dy: 20, width: 1, kind: 'input' },
+        { index: 3, dx: -10, dy: 20, width: 1, kind: 'input' },
+        { index: 4, dx: -30, dy: -10, width: 1, kind: 'input' },
+        { index: 5, dx: -30, dy: 10, width: 1, kind: 'input' },
+        { index: 6, dx: 0, dy: 10, width: 1, kind: 'output' },
+      ];
+    },
+    label(attrs) { return labelTopCenter(attrs, -23); },
+  };
+}
+
+function shiftRegLength(attrs: Record<string, AttrValue>): number {
+  return Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'length', 8))));
+}
+
+export function shiftRegisterBounds(attrs: Record<string, AttrValue>): Bounds {
+  if (attrBool(attrs, 'parallel', true)) {
+    return mkBounds(0, -20, 20 + 10 * shiftRegLength(attrs), 40);
+  }
+  return mkBounds(0, -20, 30, 40);
+}
+
+function shiftRegisterPorts(attrs: Record<string, AttrValue>): PortDef[] {
+  const w = widthOf(attrs);
+  const parallel = attrBool(attrs, 'parallel', true);
+  const len = shiftRegLength(attrs);
+  const bdsW = parallel ? 20 + 10 * len : 30;
+  const ports: PortDef[] = [
+    { index: 0, dx: bdsW, dy: 0, width: w, kind: 'output' }, // OUT
+    { index: 1, dx: 0, dy: -10, width: 1, kind: 'input' }, // SH
+    { index: 2, dx: 0, dy: 0, width: w, kind: 'input' }, // IN
+    { index: 3, dx: 0, dy: 10, width: 1, kind: 'input' }, // CK
+    { index: 4, dx: 10, dy: 20, width: 1, kind: 'input' }, // CLR
+  ];
+  if (parallel) {
+    ports.push({ index: 5, dx: 10, dy: -20, width: 1, kind: 'input' }); // LD
+    for (let i = 0; i < len; i++) {
+      ports.push({ index: 6 + 2 * i, dx: 20 + 10 * i, dy: -20, width: w, kind: 'input' });
+      ports.push({ index: 6 + 2 * i + 1, dx: 20 + 10 * i, dy: 20, width: w, kind: 'output' });
+    }
+  }
+  return ports;
+}
+
+function makeShiftRegisterDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    widthAttr(1),
+    { name: 'length', label: 'Number of Stages', kind: 'int', default: 8, min: 1, max: 32 },
+    { name: 'parallel', label: 'Parallel Load', kind: 'bool', default: true },
+    A_EDGE_TRIGGER, A_LABEL, A_LABEL_FONT,
+  ];
+  return {
+    lib: LIB_MEMORY, name: 'Shift Register', kind: 'shift-register', tool: 'shift-register',
+    baseAttrs,
+    defaults: { width: 1, length: 8, parallel: true, trigger: 'rising', label: '', labelfont: DEFAULT_FONT },
+    getAttrs: () => baseAttrs,
+    bounds: shiftRegisterBounds,
+    ports: shiftRegisterPorts,
+    label(attrs) {
+      const text = attrStr(attrs, 'label', '');
+      if (!text) return null;
+      const bds = shiftRegisterBounds(attrs);
+      return {
+        text, x: bds.x + Math.floor(bds.w / 2), y: bds.y + Math.floor(bds.h / 4),
+        halign: H_CENTER, valign: V_CENTER,
+        font: attrStr(attrs, 'labelfont', DEFAULT_FONT) || DEFAULT_FONT, color: '#000000',
+      };
+    },
+  };
+}
+
+function makeRandomDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    widthAttr(8),
+    { name: 'seed', label: 'Seed', kind: 'hexint', default: 0 },
+    A_EDGE_TRIGGER, A_LABEL, A_LABEL_FONT,
+  ];
+  return {
+    lib: LIB_MEMORY, name: 'Random', kind: 'random', tool: 'random',
+    baseAttrs,
+    defaults: { width: 8, seed: 0, trigger: 'rising', label: '', labelfont: DEFAULT_FONT },
+    getAttrs: () => baseAttrs,
+    bounds: regCounterBounds,
+    ports(attrs) {
+      const w = widthOf(attrs);
+      return [
+        { index: 0, dx: 0, dy: 0, width: w, kind: 'output' },
+        { index: 1, dx: -30, dy: -10, width: 1, kind: 'input' },
+        { index: 2, dx: -30, dy: 10, width: 1, kind: 'input' },
+        { index: 3, dx: -20, dy: 20, width: 1, kind: 'input' },
+      ];
+    },
+    label(attrs) { return labelTopCenter(attrs, -23); },
+  };
+}
+
+function makeRamDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    A_ADDR_WIDTH, A_DATA_WIDTH,
+    {
+      name: 'bus', label: 'Data Interface', kind: 'option', default: 'combined',
+      options: [
+        opt('combined', 'One synchronous load/store port'),
+        opt('asynch', 'One asynchronous load/store port'),
+        opt('separate', 'Separate load and store ports'),
+      ],
+    },
+  ];
+  return {
+    lib: LIB_MEMORY, name: 'RAM', kind: 'ram', tool: 'ram',
+    baseAttrs,
+    defaults: { addrWidth: 8, dataWidth: 8, bus: 'combined' },
+    getAttrs: () => baseAttrs,
+    bounds: () => mkBounds(-140, -40, 140, 80),
+    ports(attrs) { return ramRomPorts(attrs, true); },
+    label: () => null,
+  };
+}
+
+function makeRomDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    A_ADDR_WIDTH, A_DATA_WIDTH,
+    { name: 'contents', label: 'Contents', kind: 'multiline', default: defaultMemContents(8, 8) },
+  ];
+  return {
+    lib: LIB_MEMORY, name: 'ROM', kind: 'rom', tool: 'rom',
+    baseAttrs,
+    defaults: { addrWidth: 8, dataWidth: 8, contents: defaultMemContents(8, 8) },
+    getAttrs: () => baseAttrs,
+    bounds: () => mkBounds(-140, -40, 140, 80),
+    ports(attrs) { return ramRomPorts(attrs, false); },
+    label: () => null,
+  };
+}
+
+function ioColorAttr(name: string, label: string, def: string): AttrDef {
+  return { name, label, kind: 'color', default: def };
+}
+
+function makeJoystickDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    { name: 'bits', label: 'Bit Width', kind: 'bitwidth', default: 4, min: 2, max: 5 },
+    ioColorAttr('color', 'Color', '#ff0000'),
+  ];
+  return {
+    lib: LIB_IO, name: 'Joystick', kind: 'joystick', tool: 'joystick',
+    baseAttrs,
+    defaults: { bits: 4, color: '#ff0000' },
+    getAttrs: () => baseAttrs,
+    bounds: () => mkBounds(-30, -10, 30, 30),
+    ports(attrs) {
+      const bits = Math.max(2, Math.min(5, Math.round(attrNum(attrs, 'bits', 4))));
+      return [
+        { index: 0, dx: 0, dy: 0, width: bits, kind: 'output' },
+        { index: 1, dx: 0, dy: 10, width: bits, kind: 'output' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+function makeKeyboardDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    { name: 'buflen', label: 'Buffer Length', kind: 'int', default: 32, min: 1, max: 256 },
+    A_EDGE_TRIGGER,
+  ];
+  return {
+    lib: LIB_IO, name: 'Keyboard', kind: 'keyboard', tool: 'keyboard',
+    baseAttrs,
+    defaults: { buflen: 32, trigger: 'rising' },
+    getAttrs: () => baseAttrs,
+    bounds: () => mkBounds(0, -15, 145, 25),
+    ports() {
+      return [
+        { index: 0, dx: 20, dy: 10, width: 1, kind: 'input' },
+        { index: 1, dx: 0, dy: 0, width: 1, kind: 'input' },
+        { index: 2, dx: 10, dy: 10, width: 1, kind: 'input' },
+        { index: 3, dx: 130, dy: 10, width: 1, kind: 'output' },
+        { index: 4, dx: 140, dy: 10, width: 7, kind: 'output' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+function makeSevenSegmentDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    ioColorAttr('color', 'On Color', '#f00000'),
+    ioColorAttr('offcolor', 'Off Color', '#dcdcdc'),
+    ioColorAttr('bg', 'Background', '#ffffff00'),
+    { name: 'active', label: 'Active On High?', kind: 'bool', default: true },
+  ];
+  return {
+    lib: LIB_IO, name: '7-Segment Display', kind: 'seven-segment', tool: 'seven-segment',
+    baseAttrs,
+    defaults: { color: '#f00000', offcolor: '#dcdcdc', bg: '#ffffff00', active: true },
+    getAttrs: () => baseAttrs,
+    bounds: () => mkBounds(-5, 0, 40, 60),
+    ports() {
+      const coords: [number, number][] = [
+        [20, 0], [30, 0], [20, 60], [10, 60], [0, 60], [10, 0], [0, 0], [30, 60],
+      ];
+      return coords.map((c, i) => ({ index: i, dx: c[0], dy: c[1], width: 1, kind: 'input' as const }));
+    },
+    label: () => null,
+  };
+}
+
+function makeHexDigitDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    ioColorAttr('color', 'On Color', '#f00000'),
+    ioColorAttr('offcolor', 'Off Color', '#dcdcdc'),
+    ioColorAttr('bg', 'Background', '#ffffff00'),
+  ];
+  return {
+    lib: LIB_IO, name: 'Hex Digit Display', kind: 'hex-digit', tool: 'hex-digit',
+    baseAttrs,
+    defaults: { color: '#f00000', offcolor: '#dcdcdc', bg: '#ffffff00' },
+    getAttrs: () => baseAttrs,
+    bounds: () => mkBounds(-15, -60, 40, 60),
+    ports() {
+      return [
+        { index: 0, dx: 0, dy: 0, width: 4, kind: 'input' },
+        { index: 1, dx: 10, dy: 0, width: 1, kind: 'input' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
+function makeDotMatrixDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    {
+      name: 'inputtype', label: 'Input Format', kind: 'option', default: 'column',
+      options: [opt('column', 'Columns'), opt('row', 'Rows'), opt('select', 'Select Rows/Columns')],
+    },
+    { name: 'matrixcols', label: 'Matrix Columns', kind: 'int', default: 5, min: 1, max: 32 },
+    { name: 'matrixrows', label: 'Matrix Rows', kind: 'int', default: 7, min: 1, max: 32 },
+    ioColorAttr('color', 'On Color', '#00ff00'),
+    ioColorAttr('offcolor', 'Off Color', '#404040'),
+    { name: 'persist', label: 'Light Persistence', kind: 'int', default: 0, min: 0, max: 2147483647 },
+    {
+      name: 'dotshape', label: 'Dot Shape', kind: 'option', default: 'square',
+      options: [opt('circle', 'Circular'), opt('square', 'Square')],
+    },
+  ];
+  return {
+    lib: LIB_IO, name: 'DotMatrix', kind: 'dot-matrix', tool: 'dot-matrix',
+    baseAttrs,
+    defaults: { inputtype: 'column', matrixcols: 5, matrixrows: 7, color: '#00ff00', offcolor: '#404040', persist: 0, dotshape: 'square' },
+    getAttrs: () => baseAttrs,
+    bounds: dotMatrixBounds,
+    ports: dotMatrixPorts,
+    label: () => null,
+  };
+}
+
+function makeTtyDef(): CompDef {
+  const baseAttrs: AttrDef[] = [
+    { name: 'rows', label: 'Rows', kind: 'int', default: 8, min: 1, max: 48 },
+    { name: 'cols', label: 'Columns', kind: 'int', default: 32, min: 1, max: 120 },
+    A_EDGE_TRIGGER,
+    ioColorAttr('color', 'Color', '#000000'),
+    ioColorAttr('bg', 'Background', '#00000040'),
+  ];
+  return {
+    lib: LIB_IO, name: 'TTY', kind: 'tty', tool: 'tty',
+    baseAttrs,
+    defaults: { rows: 8, cols: 32, trigger: 'rising', color: '#000000', bg: '#00000040' },
+    getAttrs: () => baseAttrs,
+    bounds: ttyBounds,
+    ports() {
+      return [
+        { index: 0, dx: 20, dy: 10, width: 1, kind: 'input' },
+        { index: 1, dx: 0, dy: 0, width: 1, kind: 'input' },
+        { index: 2, dx: 10, dy: 10, width: 1, kind: 'input' },
+        { index: 3, dx: 0, dy: -10, width: 7, kind: 'input' },
+      ];
+    },
+    label: () => null,
+  };
+}
+
 const ALL_DEFS: CompDef[] = [
   makePinDef(),
   makeProbeDef(),
@@ -1326,6 +2956,43 @@ const ALL_DEFS: CompDef[] = [
   makeGateDef('XNOR Gate', { type: 'xnor', bonusWidth: 10, negateOutput: true, paintInputLines: true }, { xor: true }),
   makeGateDef('Odd Parity', { type: 'odd', bonusWidth: 0, negateOutput: false, paintInputLines: false }),
   makeGateDef('Even Parity', { type: 'even', bonusWidth: 0, negateOutput: false, paintInputLines: false }),
+  makeSplitterDef(),
+  makeTunnelDef(),
+  makeTransistorDef(),
+  makeTransmissionDef(),
+  makeBitExtenderDef(),
+  makeControlledDef(false),
+  makeControlledDef(true),
+  makeMultiplexerDef(),
+  makeDemultiplexerDef(),
+  makeDecoderDef(),
+  makePriorityEncoderDef(),
+  makeBitSelectorDef(),
+  makeAdderLikeDef('Adder', 'adder', 'adder', 'in1'),
+  makeAdderLikeDef('Subtractor', 'subtractor', 'subtractor', 'borrow'),
+  makeAdderLikeDef('Multiplier', 'multiplier', 'multiplier', 'width'),
+  makeDividerDef(),
+  makeNegatorDef(),
+  makeComparatorDef(),
+  makeShifterDef(),
+  makeBitAdderDef(),
+  makeBitFinderDef(),
+  makeFlipFlopDef('D Flip-Flop', 'flipflop', 'd-flipflop', 1, true, ['D']),
+  makeFlipFlopDef('T Flip-Flop', 'flipflop', 't-flipflop', 1, false, ['T']),
+  makeFlipFlopDef('J-K Flip-Flop', 'flipflop', 'jk-flipflop', 2, false, ['J', 'K']),
+  makeFlipFlopDef('S-R Flip-Flop', 'flipflop', 'sr-flipflop', 2, true, ['S', 'R']),
+  makeRegisterDef(),
+  makeCounterDef(),
+  makeShiftRegisterDef(),
+  makeRandomDef(),
+  makeRamDef(),
+  makeRomDef(),
+  makeJoystickDef(),
+  makeKeyboardDef(),
+  makeSevenSegmentDef(),
+  makeHexDigitDef(),
+  makeDotMatrixDef(),
+  makeTtyDef(),
 ];
 
 const DEF_MAP = new Map<string, CompDef>();
@@ -1368,6 +3035,19 @@ export function makeComponent(
   const def = getCompDef(lib, name);
   if (!def) return null;
   const attrs = { ...def.defaults, ...overrides };
+  // Splitter: fill per-bit routing from the default distribution.
+  if (def.kind === 'splitter') {
+    const fanout = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'fanout', 2))));
+    const incoming = clampWidth(attrNum(attrs, 'incoming', 2));
+    const dist = computeDistribution(fanout, incoming, 1);
+    for (let i = 0; i < 32; i++) {
+      if (i < incoming) {
+        if (!(i in overrides)) attrs[`bit${i}`] = dist[i];
+      } else if (!(`bit${i}` in overrides)) {
+        delete attrs[`bit${i}`];
+      }
+    }
+  }
   // make sure negate defaults exist for the actual input count
   if (def.gateAttrs) {
     for (let i = 0; i < gateInputs(attrs); i++) {
@@ -1409,6 +3089,43 @@ export const TOOL_PLACEMENTS: Partial<Record<ToolId, ToolPlacement>> = {
   xnor: { lib: LIB_GATES, name: 'XNOR Gate' },
   odd: { lib: LIB_GATES, name: 'Odd Parity' },
   even: { lib: LIB_GATES, name: 'Even Parity' },
+  splitter: { lib: LIB_WIRING, name: 'Splitter' },
+  tunnel: { lib: LIB_WIRING, name: 'Tunnel' },
+  transistor: { lib: LIB_WIRING, name: 'Transistor' },
+  transmission: { lib: LIB_WIRING, name: 'Transmission Gate' },
+  bitextender: { lib: LIB_WIRING, name: 'Bit Extender' },
+  'controlled-buffer': { lib: LIB_GATES, name: 'Controlled Buffer' },
+  'controlled-inverter': { lib: LIB_GATES, name: 'Controlled Inverter' },
+  multiplexer: { lib: LIB_PLEXERS, name: 'Multiplexer' },
+  demultiplexer: { lib: LIB_PLEXERS, name: 'Demultiplexer' },
+  decoder: { lib: LIB_PLEXERS, name: 'Decoder' },
+  'priority-encoder': { lib: LIB_PLEXERS, name: 'Priority Encoder' },
+  'bit-selector': { lib: LIB_PLEXERS, name: 'BitSelector' },
+  adder: { lib: LIB_ARITH, name: 'Adder' },
+  subtractor: { lib: LIB_ARITH, name: 'Subtractor' },
+  multiplier: { lib: LIB_ARITH, name: 'Multiplier' },
+  divider: { lib: LIB_ARITH, name: 'Divider' },
+  negator: { lib: LIB_ARITH, name: 'Negator' },
+  comparator: { lib: LIB_ARITH, name: 'Comparator' },
+  shifter: { lib: LIB_ARITH, name: 'Shifter' },
+  'bit-adder': { lib: LIB_ARITH, name: 'BitAdder' },
+  'bit-finder': { lib: LIB_ARITH, name: 'BitFinder' },
+  'd-flipflop': { lib: LIB_MEMORY, name: 'D Flip-Flop' },
+  't-flipflop': { lib: LIB_MEMORY, name: 'T Flip-Flop' },
+  'jk-flipflop': { lib: LIB_MEMORY, name: 'J-K Flip-Flop' },
+  'sr-flipflop': { lib: LIB_MEMORY, name: 'S-R Flip-Flop' },
+  register: { lib: LIB_MEMORY, name: 'Register' },
+  counter: { lib: LIB_MEMORY, name: 'Counter' },
+  'shift-register': { lib: LIB_MEMORY, name: 'Shift Register' },
+  random: { lib: LIB_MEMORY, name: 'Random' },
+  ram: { lib: LIB_MEMORY, name: 'RAM' },
+  rom: { lib: LIB_MEMORY, name: 'ROM' },
+  joystick: { lib: LIB_IO, name: 'Joystick' },
+  keyboard: { lib: LIB_IO, name: 'Keyboard' },
+  'seven-segment': { lib: LIB_IO, name: '7-Segment Display' },
+  'hex-digit': { lib: LIB_IO, name: 'Hex Digit Display' },
+  'dot-matrix': { lib: LIB_IO, name: 'DotMatrix' },
+  tty: { lib: LIB_IO, name: 'TTY' },
 };
 
 /** Maps a Toolbox explorer tool row to an editor tool (or null when unsupported). */
@@ -1430,6 +3147,16 @@ export function toolForLibraryTool(libId: string, name: string): ToolId | null {
           return 'power';
         case 'Ground':
           return 'ground';
+        case 'Splitter':
+          return 'splitter';
+        case 'Tunnel':
+          return 'tunnel';
+        case 'Transistor':
+          return 'transistor';
+        case 'Transmission Gate':
+          return 'transmission';
+        case 'Bit Extender':
+          return 'bitextender';
         default:
           return null;
       }
@@ -1455,12 +3182,85 @@ export function toolForLibraryTool(libId: string, name: string): ToolId | null {
           return 'odd';
         case 'Even Parity':
           return 'even';
+        case 'Controlled Buffer':
+          return 'controlled-buffer';
+        case 'Controlled Inverter':
+          return 'controlled-inverter';
+        default:
+          return null;
+      }
+    case 'plexers':
+      switch (name) {
+        case 'Multiplexer':
+          return 'multiplexer';
+        case 'Demultiplexer':
+          return 'demultiplexer';
+        case 'Decoder':
+          return 'decoder';
+        case 'Priority Encoder':
+          return 'priority-encoder';
+        case 'Bit Selector':
+          return 'bit-selector';
+        default:
+          return null;
+      }
+    case 'arith':
+      switch (name) {
+        case 'Adder':
+          return 'adder';
+        case 'Subtractor':
+          return 'subtractor';
+        case 'Multiplier':
+          return 'multiplier';
+        case 'Divider':
+          return 'divider';
+        case 'Negator':
+          return 'negator';
+        case 'Comparator':
+          return 'comparator';
+        case 'Shifter':
+          return 'shifter';
+        case 'Bit Adder':
+          return 'bit-adder';
+        case 'Bit Finder':
+          return 'bit-finder';
+        default:
+          return null;
+      }
+    case 'memory':
+      switch (name) {
+        case 'D Flip-Flop':
+          return 'd-flipflop';
+        case 'T Flip-Flop':
+          return 't-flipflop';
+        case 'J-K Flip-Flop':
+          return 'jk-flipflop';
+        case 'S-R Flip-Flop':
+          return 'sr-flipflop';
+        case 'Register':
+          return 'register';
+        case 'Counter':
+          return 'counter';
+        case 'Shift Register':
+          return 'shift-register';
+        case 'Random Generator':
+          return 'random';
+        case 'RAM':
+          return 'ram';
+        case 'ROM':
+          return 'rom';
         default:
           return null;
       }
     case 'io':
       if (name === 'Button') return 'button';
       if (name === 'LED') return 'led';
+      if (name === 'Joystick') return 'joystick';
+      if (name === 'Keyboard') return 'keyboard';
+      if (name === '7-Segment Display') return 'seven-segment';
+      if (name === 'Hex Digit Display') return 'hex-digit';
+      if (name === 'LED Matrix') return 'dot-matrix';
+      if (name === 'TTY') return 'tty';
       return null;
     case 'base':
       if (name === 'Poke Tool') return 'poke';
@@ -1490,10 +3290,26 @@ export function normalizeAttrValue(
 ): AttrValue | undefined {
   const def = getCompDefOf(comp);
   if (!def) return undefined;
+  const d = attrDefOf(comp, name);
+  // Splitter per-bit routing: 'none' or end index (1..fanout).
+  if (d?.kind === 'bitout' || /^bit\d+$/.test(name)) {
+    const fanout = Math.max(1, Math.min(32, Math.round(attrNum(comp.attrs, 'fanout', 2))));
+    if (raw === 'none') return 0;
+    const n = typeof raw === 'number' ? raw : parseAttrInt(String(raw));
+    if (n === null || n === undefined || !Number.isFinite(n)) return undefined;
+    return Math.max(0, Math.min(fanout, Math.round(n)));
+  }
+  if (d && (d.kind === 'int' || d.kind === 'bitwidth')) {
+    const n = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(n)) return undefined;
+    let v = Math.round(n);
+    if (d.min !== undefined) v = Math.max(d.min, v);
+    if (d.max !== undefined) v = Math.min(d.max, v);
+    return v;
+  }
   if (name === 'width' || name === 'inputs' || name === 'highDuration' || name === 'lowDuration') {
     const n = typeof raw === 'number' ? raw : Number(raw);
     if (!Number.isFinite(n)) return undefined;
-    const d = attrDefOf(comp, name);
     const min = d?.min ?? 1;
     const max = d?.max ?? 32;
     return Math.max(min, Math.min(max, Math.round(n)));
@@ -1506,7 +3322,17 @@ export function normalizeAttrValue(
     const bits = intToBits(n, width);
     return bits | 0;
   }
-  if (name === 'color' || name === 'offcolor' || name === 'labelcolor') {
+  if (d?.kind === 'hexint') {
+    const n = typeof raw === 'number' ? raw : parseAttrInt(String(raw));
+    if (n === null || n === undefined) return undefined;
+    if (name === 'max') {
+      // CounterAttributes: max is masked by the current data width.
+      return (n | 0) & maskForWidth(widthOf(comp.attrs));
+    }
+    if (name === 'seed') return n | 0;
+    return n | 0;
+  }
+  if (name === 'color' || name === 'offcolor' || name === 'labelcolor' || name === 'bg') {
     const s = String(raw).trim().toLowerCase();
     if (!/^#[0-9a-f]{6}([0-9a-f]{2})?$/.test(s)) return undefined;
     return s;
@@ -1525,17 +3351,13 @@ export function normalizeAttrValue(
     return s || DEFAULT_FONT;
   }
   if (name === 'label') return String(raw);
-  const d = attrDefOf(comp, name);
   if (!d) return undefined;
-  if (d.kind === 'bool') return !!raw;
+  if (d.kind === 'bool') return raw === true || raw === 'true' || raw === 1 || raw === '1';
   if (d.kind === 'option') {
     const s = String(raw);
     return d.options?.some((o) => o.value === s) ? s : d.default;
   }
-  if (d.kind === 'hexint') {
-    const n = typeof raw === 'number' ? raw : parseAttrInt(String(raw));
-    return n === null ? undefined : n;
-  }
+  if (d.kind === 'multiline') return String(raw);
   if (typeof d.default === 'number') {
     const n = Number(raw);
     return Number.isFinite(n) ? n : undefined;
@@ -1599,6 +3421,50 @@ export function applyAttrEdit(
   }
   if (def.kind === 'constant' && name === 'value') {
     next.value = value;
+    return next;
+  }
+
+  // Splitter fanout/incoming changes reset routing to the default distribution
+  // (SplitterAttributes.configureDefaults).
+  if (def.kind === 'splitter' && (name === 'fanout' || name === 'incoming')) {
+    next[name] = value;
+    const fanout = Math.max(1, Math.min(32, Math.round(attrNum(next, 'fanout', 2))));
+    const incoming = clampWidth(attrNum(next, 'incoming', 2));
+    const dist = computeDistribution(fanout, incoming, 1);
+    for (let i = 0; i < 32; i++) {
+      if (i < incoming) next[`bit${i}`] = dist[i];
+      else delete next[`bit${i}`];
+    }
+    return next;
+  }
+
+  // Counter width changes adjust max (CounterAttributes.setValue).
+  if (def.kind === 'counter' && name === 'width') {
+    const oldW = widthOf(comp.attrs);
+    const newW = value as number;
+    const oldMax = attrNum(comp.attrs, 'max', 255) | 0;
+    next.width = newW;
+    next.max = newW > oldW ? maskForWidth(newW) | 0 : (oldMax & maskForWidth(newW)) | 0;
+    return next;
+  }
+
+  // ROM dimension changes rescale the contents text (RomAttributes.setValue).
+  if (def.kind === 'rom' && (name === 'addrWidth' || name === 'dataWidth')) {
+    next[name] = value;
+    const aw = memAddrBits(next);
+    const dw = memDataBits(next);
+    const parsed = parseMemContents(attrStr(comp.attrs, 'contents', ''));
+    if (parsed) {
+      const mask = maskForWidth(dw);
+      const last = 2 ** aw - 1;
+      const map = new Map<number, number>();
+      for (const [k, v] of parsed.map) {
+        if (k <= last && (v & mask) !== 0) map.set(k, (v & mask) >>> 0);
+      }
+      next.contents = formatMemContents(aw, dw, map);
+    } else {
+      next.contents = defaultMemContents(aw, dw);
+    }
     return next;
   }
 

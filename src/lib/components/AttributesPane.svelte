@@ -66,11 +66,21 @@
       return def.kind === 'option' || def.kind === 'direction' || def.kind === 'iolabelloc'
         ? String(def.default)
         : def.kind === 'hexint'
-          ? hexValue(Number(def.default) || 0, Number(comp.attrs.width ?? 1))
-          : String(def.default);
+          ? hexValue(Number(def.default) || 0, Number(comp.attrs.width ?? 32))
+          : def.kind === 'bitout'
+            ? bitOutSelectValue(
+                typeof def.default === 'number' ? def.default : 0,
+              )
+            : String(def.default);
     }
-    if (def.kind === 'hexint') return hexValue(Number(v) || 0, Number(comp.attrs.width ?? 1));
+    if (def.kind === 'hexint') return hexValue(Number(v) || 0, Number(comp.attrs.width ?? 32));
+    if (def.kind === 'bitout') return bitOutSelectValue(typeof v === 'number' ? v : Number(v) || 0);
     return String(v);
+  }
+
+  /** Splitter bit routing: stored 0 = none, k>=1 = end k (displayed k-1). */
+  function bitOutSelectValue(stored: number): string {
+    return stored <= 0 ? 'none' : String(stored - 1);
   }
 
   function hexValue(value: number, width: number): string {
@@ -100,6 +110,10 @@
 
   function onSelectChange(comp: ComponentData, def: AttrDef, e: Event) {
     const value = (e.currentTarget as HTMLSelectElement).value;
+    if (def.kind === 'bitout') {
+      app.changeAttr(comp.id, def.name, value === 'none' ? 0 : Number(value) + 1);
+      return;
+    }
     app.changeAttr(comp.id, def.name, value);
   }
 
@@ -109,7 +123,7 @@
   }
 
   function onTextChange(comp: ComponentData, def: AttrDef, e: Event) {
-    const el = e.currentTarget as HTMLInputElement;
+    const el = e.currentTarget as HTMLInputElement & HTMLTextAreaElement;
     const raw = el.value;
     if (def.kind === 'font') {
       const ok = validateFontInput(raw);
@@ -196,11 +210,11 @@
                   checked={boolValue(selComp, def)}
                   onchange={(e) => onCheckChange(selComp, def, e)}
                 />
-              {:else if def.kind === 'direction' || def.kind === 'iolabelloc' || def.kind === 'option'}
+              {:else if def.kind === 'direction' || def.kind === 'iolabelloc' || def.kind === 'option' || def.kind === 'bitout'}
                 <select
                   class="cell-select"
                   aria-label={def.label}
-                  value={String(selComp.attrs[def.name] ?? def.default)}
+                  value={def.kind === 'bitout' ? currentValue(selComp, def) : String(selComp.attrs[def.name] ?? def.default)}
                   onchange={(e) => onSelectChange(selComp, def, e)}
                 >
                   {#each optionsFor(selComp, def) as opt (opt.value)}
@@ -225,6 +239,15 @@
                   value={String(selComp.attrs[def.name] ?? def.default)}
                   onchange={(e) => onTextChange(selComp, def, e)}
                 />
+              {:else if def.kind === 'multiline'}
+                <textarea
+                  class="cell-text cell-multiline"
+                  rows="6"
+                  aria-label={def.label}
+                  spellcheck="false"
+                  value={currentValue(selComp, def)}
+                  onchange={(e) => onTextChange(selComp, def, e)}
+                ></textarea>
               {:else}
                 <input
                   class="cell-text"
@@ -439,6 +462,17 @@
 
   .cell-num {
     text-align: left;
+  }
+
+  .cell-multiline {
+    height: auto;
+    min-height: 72px;
+    padding: 3px;
+    font-family: 'Courier New', Consolas, monospace;
+    font-size: 10.5px;
+    line-height: 1.35;
+    resize: vertical;
+    white-space: pre;
   }
 
   .cell-check {

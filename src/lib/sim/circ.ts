@@ -31,6 +31,7 @@ import {
 import {
   allCompDefs,
   attrStr,
+  computeDistribution,
   constantValue,
   gateInputs,
   getCompDef,
@@ -286,6 +287,15 @@ export function parseAttrRaw(def: AttrDef, raw: string): AttrValue | undefined {
       if (n === null) return def.default;
       return n | 0;
     }
+    case 'bitout': {
+      const s = raw.trim();
+      if (s === 'none') return 0;
+      const n = parseLogisimInt(s);
+      if (n === null) return def.default;
+      return n + 1;
+    }
+    case 'multiline':
+      return raw;
     case 'string':
     default:
       return raw;
@@ -305,6 +315,10 @@ function serializeAttrValue(def: AttrDef, value: AttrValue): string {
     const n = typeof value === 'number' ? value : Number(value);
     if (def.kind === 'hexint') return `0x${hex32(Number.isFinite(n) ? n : 0)}`;
     return String(Number.isFinite(n) ? Math.round(n) : 0);
+  }
+  if (def.kind === 'bitout') {
+    const n = typeof value === 'number' ? Math.round(value) : Number(value);
+    return !Number.isFinite(n) || n <= 0 ? 'none' : String(n - 1);
   }
   return String(value ?? '');
 }
@@ -326,14 +340,26 @@ function isDynamicBoolAttr(name: string): boolean {
   return /^negate\d+$/.test(name);
 }
 
-function parseComponentNode(node: XmlNode, warnings: Map<string, number>): ComponentData | null {
+function parseComponentNode(
+  node: XmlNode,
+  warnings: Map<string, number>,
+  libMap?: Map<number, number>,
+): ComponentData | null {
   const libRaw = node.attrs.lib;
   const name = node.attrs.name;
   const locRaw = node.attrs.loc;
   if (!name || libRaw === undefined) return null;
-  const lib = parseInt(libRaw, 10);
-  if (!Number.isFinite(lib)) return null;
-  const def = getCompDef(lib, name);
+  const fileLib = parseInt(libRaw, 10);
+  if (!Number.isFinite(fileLib)) return null;
+  // Library indices are file-local: resolve via the <lib desc=...> declarations.
+  const lib = libMap?.get(fileLib) ?? fileLib;
+  let def = lib >= 0 ? getCompDef(lib, name) : undefined;
+  if (!def) {
+    // Older files sometimes place a factory in a different declared library
+    // (e.g. Pin inside #Base); fall back to a unique name match.
+    const matches = allCompDefs().filter((d) => d.name === name);
+    if (matches.length === 1) def = matches[0];
+  }
   if (!def) {
     const key = `lib ${lib} "${name}"`;
     warnings.set(key, (warnings.get(key) ?? 0) + 1);
@@ -365,6 +391,30 @@ function parseComponentNode(node: XmlNode, warnings: Map<string, number>): Compo
         attrs[key] = s === 'true' || s === '1';
       }
     }
+  }
+  // Dynamic attributes beyond the base list (splitter bit routing, etc.).
+  for (const dynDef of def.getAttrs(attrs)) {
+    if (def.baseAttrs.some((b) => b.name === dynDef.name)) continue;
+    if (dynDef.name.startsWith('negate')) continue;
+    const raw = rawMap.get(dynDef.name);
+    if (raw === undefined) continue;
+    const parsed = parseAttrRaw(dynDef, raw);
+    if (parsed !== undefined) attrs[dynDef.name] = parsed;
+  }
+  if (def.kind === 'splitter') {
+    // Missing bit routes take the default distribution for the parsed
+    // fanout/incoming (SplitterAttributes.configureDefaults on load).
+    const fanout = Math.max(1, Math.min(32, Math.round(Number(attrs.fanout ?? 2)) || 2));
+    const incoming = Math.max(1, Math.min(32, Math.round(Number(attrs.incoming ?? 2)) || 2));
+    const dist = computeDistribution(fanout, incoming, 1);
+    for (let i = 0; i < incoming; i++) {
+      const key = `bit${i}`;
+      if (!rawMap.has(key)) attrs[key] = dist[i];
+      const v = attrs[key];
+      const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : dist[i];
+      attrs[key] = Math.max(0, Math.min(fanout, n));
+    }
+    for (let i = incoming; i < 32; i++) delete attrs[`bit${i}`];
   }
   // Any unexpected dynamic boolean attrs we already know about.
   for (const [k, raw] of rawMap) {
@@ -409,6 +459,17 @@ export function parseCirc(xmlText: string): CircLoadResult {
   project.main = 'main';
   project.options = { ...DEFAULT_OPTIONS };
 
+  // File-local library index -> our library index, from <lib> declarations.
+  const libMap = new Map<number, number>();
+  for (const child of childNodes(projectNode)) {
+    if (child.name !== 'lib') continue;
+    const idx = parseInt(child.attrs.name ?? '', 10);
+    if (!Number.isFinite(idx)) continue;
+    const desc = (child.attrs.desc ?? '').trim();
+    const our = (LIB_DESCS as readonly string[]).indexOf(desc);
+    libMap.set(idx, our);
+  }
+
   for (const child of childNodes(projectNode)) {
     if (child.name === 'lib') continue;
     if (child.name === 'main') {
@@ -424,7 +485,7 @@ export function parseCirc(xmlText: string): CircLoadResult {
       continue;
     }
     if (child.name === 'circuit') {
-      const circuit = parseCircuitNode(child, warnings);
+      const circuit = parseCircuitNode(child, warnings, libMap);
       if (circuit) project.circuits.push(circuit);
       continue;
     }
@@ -447,7 +508,11 @@ export function parseCirc(xmlText: string): CircLoadResult {
   return { project: cloneProject(project), warnings: warnList, skipped };
 }
 
-function parseCircuitNode(node: XmlNode, warnings: Map<string, number>): CircuitData | null {
+function parseCircuitNode(
+  node: XmlNode,
+  warnings: Map<string, number>,
+  libMap?: Map<number, number>,
+): CircuitData | null {
   const name = node.attrs.name?.trim();
   if (!name) return null;
   const circuit: CircuitData = { name, wires: [], comps: [], attrs: {} };
@@ -482,7 +547,7 @@ function parseCircuitNode(node: XmlNode, warnings: Map<string, number>): Circuit
       continue;
     }
     if (child.name === 'comp') {
-      const comp = parseComponentNode(child, warnings);
+      const comp = parseComponentNode(child, warnings, libMap);
       if (comp) comps.push(comp);
       continue;
     }

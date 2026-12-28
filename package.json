@@ -1,7 +1,7 @@
 {
   "name": "mahdi-logisim",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MahdiLogisim — classic Logisim 2.7.2 rebuilt for the browser (desktop, Android, iPhone).",
   "license": "GPL-2.0-only",
   "engines": {

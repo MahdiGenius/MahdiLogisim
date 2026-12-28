@@ -23,24 +23,37 @@ import {
   attrBool,
   attrNum,
   attrStr,
+  bitAdderOutWidth,
+  bitFinderOutWidth,
+  bitSelectorSelectBits,
   constantValue,
+  dotMatrixCols,
+  dotMatrixRows,
   facingOf,
   gateComputeOutput,
   gateInputs,
   getCompDefOf,
+  hexDigitSummary,
+  memAddrBits,
+  memDataBits,
+  memDisplayColumns,
   pinBounds,
   pullGateOutput,
   pullResistorValue,
   repairBuffer,
+  shifterDistanceBits,
+  splitterInfo,
   widthOf,
   type CompDef,
   type PortDef,
 } from './library';
 import {
   boundsContains,
+  clampWidth,
   keyLoc,
   locKey,
   makeWire,
+  maskForWidth,
   newId,
   wireContainsInterior,
   wireContainsPoint,
@@ -49,6 +62,13 @@ import {
   type ComponentData,
   type WireData,
 } from './model';
+import {
+  JavaRandom,
+  memGet,
+  memSet,
+  parseMemContents,
+  type MemMap,
+} from './mem';
 
 export const MAX_ITERATIONS = 256;
 
@@ -69,6 +89,43 @@ export interface CompMemory {
   curValue?: Value;
   // LED
   ledValue?: Value;
+  // Sequential state (flip-flops, Register, Counter). seqClock is the
+  // committed previous clock input (ClockState.lastClock).
+  seqValue?: Value;
+  seqClock?: Value;
+  regInt?: number;
+  counterCarry?: boolean;
+  // Shift Register (circular buffer, ShiftRegisterData)
+  shiftVals?: Value[];
+  shiftPos?: number;
+  // Random Generator
+  rand?: JavaRandom;
+  randResetHeld?: boolean;
+  // RAM / ROM display + poker
+  memMap?: MemMap;
+  memCurrent?: number;
+  memScroll?: number;
+  memCursor?: number;
+  memPokeVal?: number;
+  // Keyboard
+  kbdBuf?: string;
+  kbdCursor?: number;
+  kbdLastClock?: Value;
+  // TTY
+  ttyCommitted?: string[];
+  ttyLastRow?: string;
+  ttyRow?: number;
+  ttyLastClock?: Value;
+  // DotMatrix
+  dotGrid?: Value[];
+  dotPersist?: number[];
+  // Joystick
+  joyX?: number;
+  joyY?: number;
+  // 7-segment / hex-digit summary bits
+  segSummary?: number;
+  // Shift-register poker stage
+  pokeStage?: number;
 }
 
 export interface SimMemory {
@@ -149,6 +206,13 @@ export interface Junction {
   net: number;
 }
 
+export interface BitLink {
+  fromNet: number;
+  fromBit: number;
+  toNet: number;
+  toBit: number;
+}
+
 export interface Topology {
   comps: CompTopo[];
   compById: Map<string, CompTopo>;
@@ -158,6 +222,8 @@ export interface Topology {
   wireNet: number[];
   junctions: Junction[];
   hasWidthConflict: boolean;
+  /** splitter bit routes: incoming-net bit <-> end-net bit */
+  bitLinks: BitLink[];
 }
 
 interface SimplePoint {
@@ -327,6 +393,96 @@ export function buildTopology(circuit: CircuitData): Topology {
     if (conflict) anyConflict = true;
   }
 
+  // Tunnels: physically separate nets sharing a non-empty label and width
+  // are the same logical net (Tunnel propagation is handled by the circuit).
+  {
+    const tunnelGroups = new Map<string, number[]>();
+    for (const ct of comps) {
+      if (ct.def.kind !== 'tunnel') continue;
+      const label = attrStr(ct.comp.attrs, 'label', '').trim();
+      if (!label) continue;
+      const netId = ct.ports[0]?.net ?? -1;
+      if (netId < 0) continue;
+      const net = nets[netId];
+      if (!net || !net.hasThreads) continue;
+      const key = `${label}\u0000${net.width}`;
+      const arr = tunnelGroups.get(key) ?? [];
+      if (!arr.includes(netId)) arr.push(netId);
+      tunnelGroups.set(key, arr);
+    }
+    const mergeGroups = [...tunnelGroups.values()].filter((g) => g.length > 1);
+    if (mergeGroups.length > 0) {
+      const remap = new Map<number, number>();
+      const groups: number[][] = [];
+      const inGroup = new Set<number>();
+      for (const g of mergeGroups) for (const id of g) inGroup.add(id);
+      // Canonical order: groups by their smallest old id, singletons in place.
+      const handled = new Set<number>();
+      for (let id = 0; id < nets.length; id++) {
+        if (handled.has(id)) continue;
+        const g = mergeGroups.find((gr) => gr.includes(id));
+        if (g) {
+          const newId2 = groups.length;
+          for (const oldId of g) { remap.set(oldId, newId2); handled.add(oldId); }
+          groups.push([...g].sort((a, b) => a - b));
+        } else {
+          remap.set(id, groups.length);
+          handled.add(id);
+          groups.push([id]);
+        }
+      }
+      void inGroup;
+      const merged: NetTopo[] = groups.map((g, newId2) => {
+        const first = nets[g[0]];
+        const net: NetTopo = {
+          id: newId2,
+          points: [],
+          width: first.width,
+          widthConflict: first.widthConflict,
+          hasThreads: first.hasThreads,
+          pull: Value.UNKNOWN,
+          hasPull: false,
+          wireIndices: [],
+          portRefs: [],
+        };
+        for (const oldId of g) {
+          const old = nets[oldId];
+          net.points.push(...old.points);
+          net.portRefs.push(...old.portRefs);
+          if (old.hasPull) {
+            net.pull = net.hasPull ? net.pull.combine(old.pull) : old.pull;
+            net.hasPull = true;
+          }
+        }
+        return net;
+      });
+      nets.length = 0;
+      nets.push(...merged);
+      for (const [k, oldId] of [...pointNet.entries()]) pointNet.set(k, remap.get(oldId)!);
+      for (const ct of comps) for (const p of ct.ports) p.net = remap.get(p.net) ?? p.net;
+    }
+  }
+
+  // Splitter bit routes.
+  const bitLinks: BitLink[] = [];
+  for (const ct of comps) {
+    if (ct.def.kind !== 'splitter') continue;
+    const info = splitterInfo(ct.comp.attrs);
+    const inNet = ct.ports[0]?.net ?? -1;
+    if (inNet < 0 || !nets[inNet]?.hasThreads) continue;
+    for (let b = 0; b < info.incoming; b++) {
+      const e = info.bitEnd[b];
+      if (e <= 0) continue;
+      const endPort = ct.ports[e];
+      if (!endPort) continue;
+      const endNet = endPort.net;
+      const thread = info.bitThread[b];
+      if (thread < 0 || !nets[endNet]?.hasThreads) continue;
+      if (thread >= nets[endNet].width || b >= nets[inNet].width) continue;
+      bitLinks.push({ fromNet: inNet, fromBit: b, toNet: endNet, toBit: thread });
+    }
+  }
+
   // Wire -> net mapping (only needed for painting wires).
   const wireNet: number[] = new Array(circuit.wires.length).fill(-1);
   for (let wi = 0; wi < circuit.wires.length; wi++) {
@@ -346,7 +502,7 @@ export function buildTopology(circuit: CircuitData): Topology {
     if (count > 2) junctions.push({ x: pt.x, y: pt.y, net: pointNet.get(k)! });
   }
 
-  return { comps, compById, nets, pointNet, wireNet, junctions, hasWidthConflict: anyConflict };
+  return { comps, compById, nets, pointNet, wireNet, junctions, hasWidthConflict: anyConflict, bitLinks };
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +537,436 @@ function valueSig(v: Value): string {
 interface EvalHelpers {
   memory: SimMemory;
   gateError: boolean;
+  /** true only during the single "commit" pass that applies clock edges */
+  edgeArmed: boolean;
+  /** clock values committed at the end of the previous runSimulation */
+  prevClocks: Map<string, Value>;
+  /** components whose edge was already applied during this run */
+  committed: Set<string>;
+}
+
+/** ClockState.updateClock edge test (old clock is the committed previous value). */
+function edgeBetween(oldClock: Value, newClock: Value, trigger: string): boolean {
+  if (trigger === 'falling') return oldClock === Value.TRUE && newClock === Value.FALSE;
+  if (trigger === 'high') return newClock === Value.TRUE;
+  if (trigger === 'low') return newClock === Value.FALSE;
+  return oldClock === Value.FALSE && newClock === Value.TRUE;
+}
+
+function isLevelTrigger(trigger: string): boolean {
+  return trigger === 'high' || trigger === 'low';
+}
+
+/** Adder.computeSum */
+function computeSum(w: number, a: Value, b: Value, cIn: Value): [Value, Value] {
+  let cin = cIn;
+  if (cin === Value.UNKNOWN || cin.width === 0) cin = Value.FALSE;
+  if (a.isFullyDefined() && b.isFullyDefined() && cin.isFullyDefined()) {
+    const sum = (a.toIntValue() >>> 0) + (b.toIntValue() >>> 0) + (cin.toIntValue() >>> 0);
+    const carry = Math.floor(sum / 2 ** w) % 2 === 1 ? Value.TRUE : Value.FALSE;
+    return [Value.createKnown(w, sum), carry];
+  }
+  const bits: Value[] = new Array(w);
+  let carry: Value = cin;
+  for (let i = 0; i < w; i++) {
+    if (carry === Value.ERROR) {
+      bits[i] = Value.ERROR;
+    } else if (carry === Value.UNKNOWN) {
+      bits[i] = Value.UNKNOWN;
+    } else {
+      const ab = a.get(i);
+      const bb = b.get(i);
+      if (ab === Value.ERROR || bb === Value.ERROR) {
+        bits[i] = Value.ERROR;
+        carry = Value.ERROR;
+      } else if (ab === Value.UNKNOWN || bb === Value.UNKNOWN) {
+        bits[i] = Value.UNKNOWN;
+        carry = Value.UNKNOWN;
+      } else {
+        const sum = (ab === Value.TRUE ? 1 : 0) + (bb === Value.TRUE ? 1 : 0) + (carry === Value.TRUE ? 1 : 0);
+        bits[i] = (sum & 1) === 1 ? Value.TRUE : Value.FALSE;
+        carry = sum >= 2 ? Value.TRUE : Value.FALSE;
+      }
+    }
+  }
+  return [Value.fromBits(bits), carry];
+}
+
+function findUnknownBit(vals: Value[]): number {
+  for (let i = 0; i < vals.length; i++) if (!vals[i].isFullyDefined()) return i;
+  return vals.length;
+}
+function findErrorBit(vals: Value[]): number {
+  for (let i = 0; i < vals.length; i++) if (vals[i].isErrorValue()) return i;
+  return vals.length;
+}
+function knownBitsValue(vals: Value[]): number {
+  let ret = 0;
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i].toIntValue();
+    if (v < 0) return ret;
+    ret |= v << i;
+  }
+  return ret;
+}
+
+/** Multiplier.computeProduct */
+function computeProduct(w: number, a: Value, b: Value, cInRaw: Value): [Value, Value] {
+  let cIn = cInRaw;
+  if (cIn.width === 0 || cIn.isUnknown()) cIn = Value.createKnown(w, 0);
+  if (a.isFullyDefined() && b.isFullyDefined() && cIn.isFullyDefined()) {
+    const sum = (a.toIntValue() >>> 0) * (b.toIntValue() >>> 0) + (cIn.toIntValue() >>> 0);
+    return [
+      Value.createKnown(w, sum),
+      Value.createKnown(w, Math.floor(sum / 2 ** w)),
+    ];
+  }
+  const avals = a.getAll();
+  const bvals = b.getAll();
+  const cvals = cIn.getAll();
+  const known = Math.min(findUnknownBit(avals), findUnknownBit(bvals), findUnknownBit(cvals));
+  const error = Math.min(findErrorBit(avals), findErrorBit(bvals), findErrorBit(cvals));
+  const ret = knownBitsValue(avals) * knownBitsValue(bvals) + knownBitsValue(cvals);
+  const bits: Value[] = new Array(w);
+  for (let i = 0; i < w; i++) {
+    if (i < known) bits[i] = ((ret & (1 << i)) !== 0 ? Value.TRUE : Value.FALSE);
+    else if (i < error) bits[i] = Value.UNKNOWN;
+    else bits[i] = Value.ERROR;
+  }
+  return [
+    Value.fromBits(bits),
+    error < w ? Value.createError(w) : Value.createUnknown(w),
+  ];
+}
+
+/** Divider.computeResult (unsigned long division) */
+function computeQuotient(w: number, a: Value, b: Value, upperRaw: Value): [Value, Value] {
+  let upper = upperRaw;
+  if (upper.width === 0 || upper.isUnknown()) upper = Value.createKnown(w, 0);
+  if (a.isFullyDefined() && b.isFullyDefined() && upper.isFullyDefined()) {
+    const num = (BigInt(upper.toIntValue() >>> 0) << BigInt(w)) | BigInt(a.toIntValue() >>> 0);
+    let den = BigInt(b.toIntValue() >>> 0);
+    if (den === 0n) den = 1n;
+    let result = num / den;
+    let rem = num % den;
+    if (rem < 0n) {
+      rem += den;
+      result -= 1n;
+    }
+    return [Value.createKnown(w, Number(result)), Value.createKnown(w, Number(rem))];
+  }
+  if (a.isErrorValue() || b.isErrorValue() || upper.isErrorValue()) {
+    return [Value.createError(w), Value.createError(w)];
+  }
+  return [Value.createUnknown(w), Value.createUnknown(w)];
+}
+
+/** Negator.propagate undefined-bit algorithm */
+function negatorOutput(input: Value): Value {
+  if (input.isFullyDefined()) {
+    return Value.createKnown(input.width, -input.toIntValue());
+  }
+  const bits = input.getAll();
+  let fill: Value = Value.FALSE;
+  let pos = 0;
+  while (pos < bits.length) {
+    if (bits[pos] === Value.FALSE) {
+      bits[pos] = fill;
+    } else if (bits[pos] === Value.TRUE) {
+      if (fill !== Value.FALSE) bits[pos] = fill;
+      pos++;
+      break;
+    } else if (bits[pos] === Value.ERROR) {
+      fill = Value.ERROR;
+    } else {
+      if (fill === Value.FALSE) fill = bits[pos];
+      else bits[pos] = fill;
+    }
+    pos++;
+  }
+  while (pos < bits.length) {
+    if (bits[pos] === Value.TRUE) bits[pos] = Value.FALSE;
+    else if (bits[pos] === Value.FALSE) bits[pos] = Value.TRUE;
+    pos++;
+  }
+  return Value.fromBits(bits);
+}
+
+/** Comparator.propagate */
+function comparatorOutputs(a: Value, b: Value, signed: boolean): [Value, Value, Value] {
+  let gt: Value = Value.FALSE;
+  let eq: Value = Value.TRUE;
+  let lt: Value = Value.FALSE;
+  const ax = a.getAll();
+  const bx = b.getAll();
+  const maxlen = Math.max(ax.length, bx.length);
+  for (let pos = maxlen - 1; pos >= 0; pos--) {
+    let ab = pos < ax.length ? ax[pos] : Value.ERROR;
+    let bb = pos < bx.length ? bx[pos] : Value.ERROR;
+    if (pos === ax.length - 1 && ab !== bb && signed) {
+      const t = ab; ab = bb; bb = t;
+    }
+    if (ab === Value.ERROR || bb === Value.ERROR) {
+      gt = Value.ERROR; eq = Value.ERROR; lt = Value.ERROR;
+      break;
+    } else if (ab === Value.UNKNOWN || bb === Value.UNKNOWN) {
+      gt = Value.UNKNOWN; eq = Value.UNKNOWN; lt = Value.UNKNOWN;
+      break;
+    } else if (ab !== bb) {
+      eq = Value.FALSE;
+      if (ab === Value.TRUE) gt = Value.TRUE;
+      else lt = Value.TRUE;
+      break;
+    }
+  }
+  return [gt, eq, lt];
+}
+
+/** Shifter.propagate */
+function shifterOutput(attrs: Record<string, AttrValue>, vx: Value, vd: Value): Value {
+  const bits = clampWidth(attrNum(attrs, 'width', 8));
+  const shiftType = attrStr(attrs, 'shift', 'll');
+  if (vd.isFullyDefined() && vx.width === bits) {
+    let d = vd.toIntValue();
+    if (d === 0) return vx;
+    if (vx.isFullyDefined()) {
+      const x = vx.toIntValue() >>> 0;
+      let y: number;
+      if (shiftType === 'lr') {
+        y = x >>> d;
+      } else if (shiftType === 'ar') {
+        if (d >= bits) d = bits - 1;
+        const xs = x | 0;
+        y = (xs >> d) | ((xs << (32 - bits)) >> (32 - bits + d));
+      } else if (shiftType === 'rr') {
+        if (d >= bits) d -= bits;
+        y = (x >>> d) | (x << (bits - d));
+      } else if (shiftType === 'rl') {
+        if (d >= bits) d -= bits;
+        y = (x << d) | (x >>> (bits - d));
+      } else {
+        y = x << d;
+      }
+      return Value.createKnown(bits, y);
+    }
+    const x = vx.getAll();
+    const y: Value[] = new Array(bits);
+    if (shiftType === 'lr') {
+      if (d >= bits) d = bits;
+      for (let i = 0; i < bits - d; i++) y[i] = x[d + i];
+      for (let i = bits - d; i < bits; i++) y[i] = Value.FALSE;
+    } else if (shiftType === 'ar') {
+      if (d >= bits) d = bits;
+      for (let i = 0; i < x.length - d; i++) y[i] = x[d + i];
+      for (let i = bits - d; i < y.length; i++) y[i] = x[bits - 1];
+    } else if (shiftType === 'rr') {
+      if (d >= bits) d -= bits;
+      for (let i = 0; i < bits - d; i++) y[i] = x[d + i];
+      for (let i = 0; i < d; i++) y[bits - d + i] = x[i];
+    } else if (shiftType === 'rl') {
+      if (d >= bits) d -= bits;
+      for (let i = 0; i < d; i++) y[i] = x[x.length - d + i];
+      for (let i = 0; i < bits - d; i++) y[d + i] = x[i];
+    } else {
+      if (d >= bits) d = bits;
+      for (let i = 0; i < d; i++) y[i] = Value.FALSE;
+      for (let i = 0; i < bits - d; i++) y[d + i] = x[i];
+    }
+    return Value.fromBits(y);
+  }
+  return Value.createError(bits);
+}
+
+/** Transistor.computeOutput */
+export function transistorOutput(isP: boolean, input: Value, gate: Value, w: number): Value {
+  const desired = isP ? Value.FALSE : Value.TRUE;
+  if (!gate.isFullyDefined()) {
+    if (input.isFullyDefined()) return Value.createError(w);
+    const vals = input.getAll();
+    for (let i = 0; i < vals.length; i++) if (vals[i] !== Value.UNKNOWN) vals[i] = Value.ERROR;
+    return Value.fromBits(vals);
+  }
+  if (gate !== desired) return Value.createUnknown(w);
+  return input;
+}
+
+/** TransmissionGate.computeOutput */
+export function transmissionOutput(input: Value, gate0: Value, gate1: Value, w: number): Value {
+  if (gate0.isFullyDefined() && gate1.isFullyDefined() && gate0 !== gate1) {
+    return gate0 === Value.TRUE ? Value.createUnknown(w) : input;
+  }
+  if (input.isFullyDefined()) return Value.createError(w);
+  const vals = input.getAll();
+  for (let i = 0; i < vals.length; i++) if (vals[i] !== Value.UNKNOWN) vals[i] = Value.ERROR;
+  return Value.fromBits(vals);
+}
+
+// --- Shift register circular buffer (ShiftRegisterData) ---
+
+function srEnsure(m: CompMemory, w: number, len: number): void {
+  if (!m.shiftVals || m.shiftPos === undefined) {
+    m.shiftVals = new Array(len).fill(null).map(() => Value.createKnown(w, 0));
+    m.shiftPos = 0;
+    return;
+  }
+  if (m.shiftVals.length !== len) {
+    const old = m.shiftVals;
+    const oldPos = m.shiftPos;
+    const next: Value[] = new Array(len);
+    const copy = Math.min(len, old.length);
+    for (let i = 0; i < copy; i++) {
+      next[i] = old[(oldPos + i) % old.length];
+    }
+    for (let i = copy; i < len; i++) next[i] = Value.createKnown(w, 0);
+    m.shiftVals = next;
+    m.shiftPos = 0;
+  }
+  for (let i = 0; i < m.shiftVals.length; i++) {
+    if (m.shiftVals[i].width !== w) m.shiftVals[i] = m.shiftVals[i].extendWidth(w, Value.FALSE);
+  }
+}
+function srClear(m: CompMemory, w: number, len: number): void {
+  srEnsure(m, w, len);
+  m.shiftVals = new Array(len).fill(null).map(() => Value.createKnown(w, 0));
+  m.shiftPos = 0;
+}
+function srPush(m: CompMemory, v: Value): void {
+  const vals = m.shiftVals!;
+  const pos = m.shiftPos ?? 0;
+  vals[pos] = v;
+  m.shiftPos = pos >= vals.length - 1 ? 0 : pos + 1;
+}
+function srGet(m: CompMemory, index: number): Value {
+  const vals = m.shiftVals!;
+  const pos = m.shiftPos ?? 0;
+  let i = pos + index;
+  if (i >= vals.length) i -= vals.length;
+  return vals[i];
+}
+function srSet(m: CompMemory, index: number, v: Value): void {
+  const vals = m.shiftVals!;
+  const pos = m.shiftPos ?? 0;
+  let i = pos + index;
+  if (i >= vals.length) i -= vals.length;
+  vals[i] = v;
+}
+
+// --- Keyboard / TTY / DotMatrix state ---
+
+function kbdEnsure(m: CompMemory, buflen: number): void {
+  if (m.kbdBuf === undefined) m.kbdBuf = '';
+  if (m.kbdCursor === undefined) m.kbdCursor = 0;
+  if (m.kbdLastClock === undefined) m.kbdLastClock = Value.UNKNOWN;
+  if (m.kbdBuf.length > buflen) m.kbdBuf = m.kbdBuf.slice(0, buflen);
+  if (m.kbdCursor > m.kbdBuf.length) m.kbdCursor = m.kbdBuf.length;
+}
+
+function ttyEnsure(m: CompMemory, rows: number, cols: number): void {
+  if (m.ttyCommitted === undefined) {
+    m.ttyCommitted = new Array(Math.max(0, rows - 1)).fill('');
+    m.ttyLastRow = '';
+    m.ttyRow = 0;
+    m.ttyLastClock = Value.UNKNOWN;
+    return;
+  }
+  const want = Math.max(0, rows - 1);
+  if (m.ttyCommitted.length !== want) {
+    const row = m.ttyRow ?? 0;
+    let next: string[];
+    if (rows > m.ttyCommitted.length + 1 || row < want) {
+      next = new Array(want).fill('');
+      for (let i = 0; i < Math.min(row, want); i++) next[i] = m.ttyCommitted[i] ?? '';
+    } else {
+      next = new Array(want).fill('');
+      for (let i = 0; i < want; i++) next[i] = m.ttyCommitted[row - want + i] ?? '';
+      m.ttyRow = want;
+    }
+    m.ttyCommitted = next;
+  }
+  if ((m.ttyLastRow ?? '').length > cols) m.ttyLastRow = (m.ttyLastRow ?? '').slice(0, cols);
+}
+
+function ttyCommitRow(m: CompMemory): void {
+  const committed = m.ttyCommitted!;
+  const row = m.ttyRow ?? 0;
+  if (row >= committed.length) {
+    committed.shift();
+    committed.push(m.ttyLastRow ?? '');
+    // Java keeps row == rowData.length and writes into the last slot;
+    // shifting keeps the visible window identical.
+    if (committed.length === 0) committed.push(m.ttyLastRow ?? '');
+  } else {
+    committed[row] = m.ttyLastRow ?? '';
+    m.ttyRow = row + 1;
+  }
+  m.ttyLastRow = '';
+}
+
+function ttyAddChar(m: CompMemory, c: string, cols: number): void {
+  const code = c.charCodeAt(0);
+  if (code === 12) {
+    m.ttyCommitted = new Array(m.ttyCommitted!.length).fill('');
+    m.ttyLastRow = '';
+    m.ttyRow = 0;
+    return;
+  }
+  if (c === '\b') {
+    const cur = m.ttyLastRow ?? '';
+    if (cur.length > 0) m.ttyLastRow = cur.slice(0, -1);
+    return;
+  }
+  if (c === '\n' || c === '\r') {
+    ttyCommitRow(m);
+    return;
+  }
+  if (code < 32 || code === 127) return;
+  if ((m.ttyLastRow ?? '').length === cols) ttyCommitRow(m);
+  m.ttyLastRow = (m.ttyLastRow ?? '') + c;
+}
+
+function dotEnsure(m: CompMemory, rows: number, cols: number, tick: number): void {
+  const len = rows * cols;
+  if (!m.dotGrid || m.dotGrid.length !== len) {
+    m.dotGrid = new Array(len).fill(Value.UNKNOWN);
+    m.dotPersist = new Array(len).fill(tick - 1);
+  }
+}
+
+function dotSetCells(
+  m: CompMemory, indices: number[], vals: Value[], persist: number,
+): void {
+  for (let i = 0; i < vals.length; i++) {
+    const g = indices[i];
+    if (g === undefined || g < 0 || g >= m.dotGrid!.length) continue;
+    const val = vals[i];
+    if (m.dotGrid![g] === Value.TRUE) m.dotPersist![g] = persist - 1;
+    m.dotGrid![g] = val;
+    if (val === Value.TRUE) m.dotPersist![g] = persist;
+  }
+}
+
+export function dotCellValue(m: CompMemory, row: number, col: number, cols: number, tick: number): Value {
+  const idx = row * cols + col;
+  const ret = m.dotGrid?.[idx] ?? Value.UNKNOWN;
+  if (ret === Value.FALSE && (m.dotPersist?.[idx] ?? -1) - tick >= 0) return Value.TRUE;
+  return ret;
+}
+
+function seqSigOf(m: CompMemory | undefined): string {
+  if (!m) return '';
+  const parts: string[] = [
+    m.seqValue?.toString() ?? '',
+    String(m.regInt ?? ''),
+    m.shiftVals ? m.shiftVals.map((v) => v.toString()).join(',') : '',
+    String(m.shiftPos ?? ''),
+    String(m.rand?.value ?? ''),
+    String(m.memCurrent ?? ''),
+    String(m.memMap?.size ?? ''),
+    m.kbdBuf ?? '',
+    `${m.ttyRow ?? ''}:${m.ttyLastRow ?? ''}:${(m.ttyCommitted ?? []).join('/')}`,
+    m.dotGrid ? m.dotGrid.map((v) => v.toString()).join('') : '',
+  ];
+  return parts.join('|');
 }
 
 function pinEnsureState(
@@ -424,6 +1010,13 @@ function evaluateComponents(
       return v ?? Value.NIL;
     };
     const portConnected = (portIndex: number): boolean => !!ct.ports[portIndex]?.connected;
+    const edgeTrigger = (cur: Value, trigger: string, init: Value): boolean => {
+      if (!helpers.edgeArmed || helpers.committed.has(ct.comp.id)) return false;
+      const old = helpers.prevClocks.get(ct.comp.id) ?? init;
+      const t = edgeBetween(old, cur, trigger);
+      if (t) helpers.committed.add(ct.comp.id);
+      return t;
+    };
 
     switch (def.kind) {
       case 'pin': {
@@ -529,6 +1122,599 @@ function evaluateComponents(
         drives[0] = out;
         break;
       }
+      case 'splitter':
+      case 'tunnel':
+        // Routing handled at the net level (bit clusters / tunnel merge).
+        break;
+      case 'transistor': {
+        drives[0] = transistorOutput(
+          attrStr(attrs, 'type', 'p') === 'p', netVal(1), netVal(2), widthOf(attrs),
+        );
+        break;
+      }
+      case 'transmission': {
+        drives[0] = transmissionOutput(netVal(1), netVal(2), netVal(3), widthOf(attrs));
+        break;
+      }
+      case 'bitextender': {
+        const inW = clampWidth(attrNum(attrs, 'in_width', 8));
+        void inW;
+        const outW = clampWidth(attrNum(attrs, 'out_width', 16));
+        const input = netVal(1);
+        const type = attrStr(attrs, 'type', 'zero');
+        let extend: Value;
+        if (type === 'one') extend = Value.TRUE;
+        else if (type === 'sign') extend = input.width > 0 ? input.get(input.width - 1) : Value.ERROR;
+        else if (type === 'input') {
+          extend = netVal(2);
+          if (extend.width !== 1) extend = Value.ERROR;
+        } else extend = Value.FALSE;
+        drives[0] = input.extendWidth(outW, extend);
+        break;
+      }
+      case 'controlled': {
+        const w = widthOf(attrs);
+        const control = netVal(2);
+        const isInverter = def.name === 'Controlled Inverter';
+        if (control === Value.TRUE) {
+          const input = netVal(1);
+          drives[0] = isInverter ? input.not() : input;
+        } else if (control === Value.ERROR || control === Value.UNKNOWN) {
+          drives[0] = Value.createError(w);
+        } else {
+          drives[0] = gateError ? Value.createError(w) : Value.createUnknown(w);
+        }
+        break;
+      }
+      case 'multiplexer': {
+        const dataW = widthOf(attrs);
+        const selW = clampWidth(attrNum(attrs, 'select', 1));
+        const inputs = 1 << selW;
+        const enable = attrBool(attrs, 'enable', true);
+        const en = enable ? netVal(inputs + 1) : Value.TRUE;
+        let out: Value;
+        if (en === Value.FALSE) {
+          out = Value.repeat(attrStr(attrs, 'disabled', 'Z') === '0' ? Value.FALSE : Value.UNKNOWN, dataW);
+        } else if (en === Value.ERROR && portConnected(inputs + 1)) {
+          out = Value.createError(dataW);
+        } else {
+          const sel = netVal(inputs);
+          if (sel.isFullyDefined()) out = netVal(sel.toIntValue());
+          else if (sel.isErrorValue()) out = Value.createError(dataW);
+          else out = Value.createUnknown(dataW);
+        }
+        drives[ct.ports.length - 1] = out;
+        break;
+      }
+      case 'demultiplexer': {
+        const dataW = widthOf(attrs);
+        const selW = clampWidth(attrNum(attrs, 'select', 1));
+        const outputs = 1 << selW;
+        const enable = attrBool(attrs, 'enable', true);
+        const en = enable ? netVal(outputs + 1) : Value.TRUE;
+        let others: Value = attrBool(attrs, 'tristate', false)
+          ? Value.createUnknown(dataW) : Value.createKnown(dataW, 0);
+        let outIndex = -1;
+        let out: Value | null = null;
+        if (en === Value.FALSE) {
+          others = Value.repeat(attrStr(attrs, 'disabled', 'Z') === '0' ? Value.FALSE : Value.UNKNOWN, dataW);
+        } else if (en === Value.ERROR && portConnected(outputs + 1)) {
+          others = Value.createError(dataW);
+        } else {
+          const sel = netVal(outputs);
+          if (sel.isFullyDefined()) {
+            outIndex = sel.toIntValue();
+            out = netVal(outputs + (enable ? 2 : 1));
+          } else if (sel.isErrorValue()) {
+            others = Value.createError(dataW);
+          } else {
+            others = Value.createUnknown(dataW);
+          }
+        }
+        for (let i = 0; i < outputs; i++) drives[i] = i === outIndex ? out : others;
+        break;
+      }
+      case 'decoder': {
+        const selW = clampWidth(attrNum(attrs, 'select', 1));
+        const outputs = 1 << selW;
+        const enable = attrBool(attrs, 'enable', true);
+        let others: Value = attrBool(attrs, 'tristate', false) ? Value.UNKNOWN : Value.FALSE;
+        let outIndex = -1;
+        let out: Value | null = null;
+        const en = enable ? netVal(outputs + 1) : Value.TRUE;
+        if (en === Value.FALSE) {
+          others = attrStr(attrs, 'disabled', 'Z') === '0' ? Value.FALSE : Value.UNKNOWN;
+        } else if (en === Value.ERROR && portConnected(outputs + 1)) {
+          others = Value.ERROR;
+        } else {
+          const sel = netVal(outputs);
+          if (sel.isFullyDefined()) {
+            outIndex = sel.toIntValue();
+            out = Value.TRUE;
+          } else if (sel.isErrorValue()) {
+            others = Value.ERROR;
+          } else {
+            others = Value.UNKNOWN;
+          }
+        }
+        for (let i = 0; i < outputs; i++) drives[i] = i === outIndex ? out : others;
+        break;
+      }
+      case 'priority-encoder': {
+        const selW = clampWidth(attrNum(attrs, 'select', 3));
+        const n = 1 << selW;
+        const enabled = netVal(n + 1) !== Value.FALSE;
+        let found = -1;
+        let outDefault: Value;
+        if (enabled) {
+          outDefault = Value.createUnknown(selW);
+          for (let i = n - 1; i >= 0; i--) {
+            if (netVal(i) === Value.TRUE) { found = i; break; }
+          }
+        } else {
+          outDefault = Value.repeat(attrStr(attrs, 'disabled', 'Z') === '0' ? Value.FALSE : Value.UNKNOWN, selW);
+        }
+        if (found < 0) {
+          drives[n] = outDefault;
+          drives[n + 2] = enabled ? Value.TRUE : Value.FALSE;
+          drives[n + 3] = Value.FALSE;
+        } else {
+          drives[n] = Value.createKnown(selW, found);
+          drives[n + 2] = Value.FALSE;
+          drives[n + 3] = Value.TRUE;
+        }
+        break;
+      }
+      case 'bit-selector': {
+        const data = netVal(1);
+        const sel = netVal(2);
+        const groupW = clampWidth(attrNum(attrs, 'group', 1));
+        let group: Value;
+        if (!sel.isFullyDefined()) {
+          group = Value.createUnknown(groupW);
+        } else {
+          const shift = sel.toIntValue() * groupW;
+          if (shift >= data.width) {
+            group = Value.createKnown(groupW, 0);
+          } else if (groupW === 1) {
+            group = data.get(shift);
+          } else {
+            const bits: Value[] = new Array(groupW);
+            for (let i = 0; i < groupW; i++) {
+              bits[i] = shift + i >= data.width ? Value.FALSE : data.get(shift + i);
+            }
+            group = Value.fromBits(bits);
+          }
+        }
+        drives[0] = group;
+        break;
+      }
+      case 'adder': {
+        const [out, carry] = computeSum(widthOf(attrs), netVal(0), netVal(1), netVal(3));
+        drives[2] = out;
+        drives[4] = carry;
+        break;
+      }
+      case 'subtractor': {
+        const w = widthOf(attrs);
+        let bIn = netVal(3);
+        if (bIn === Value.UNKNOWN || bIn.width === 0) bIn = Value.FALSE;
+        const [out, carry] = computeSum(w, netVal(0), netVal(1).not(), bIn.not());
+        drives[2] = out;
+        drives[4] = carry.not();
+        break;
+      }
+      case 'multiplier': {
+        const [out, carry] = computeProduct(widthOf(attrs), netVal(0), netVal(1), netVal(3));
+        drives[2] = out;
+        drives[4] = carry;
+        break;
+      }
+      case 'divider': {
+        const [out, rem] = computeQuotient(widthOf(attrs), netVal(0), netVal(1), netVal(3));
+        drives[2] = out;
+        drives[4] = rem;
+        break;
+      }
+      case 'negator': {
+        drives[1] = negatorOutput(netVal(0));
+        break;
+      }
+      case 'comparator': {
+        const signed = attrStr(attrs, 'mode', 'twosComplement') !== 'unsigned';
+        const [gt, eq, lt] = comparatorOutputs(netVal(0), netVal(1), signed);
+        drives[2] = gt;
+        drives[3] = eq;
+        drives[4] = lt;
+        break;
+      }
+      case 'shifter': {
+        drives[2] = shifterOutput(attrs, netVal(0), netVal(1));
+        break;
+      }
+      case 'bit-adder': {
+        const inputs = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'inputs', 1))));
+        let minCount = 0;
+        let maxCount = 0;
+        for (let i = 1; i <= inputs; i++) {
+          const bits = netVal(i).getAll();
+          for (const b of bits) {
+            if (b === Value.TRUE) minCount++;
+            if (b !== Value.FALSE) maxCount++;
+          }
+        }
+        let unknownMask = 0;
+        for (let i = minCount + 1; i <= maxCount; i++) unknownMask |= minCount ^ i;
+        const outW = bitAdderOutWidth(attrs);
+        const bits: Value[] = new Array(outW);
+        for (let i = 0; i < outW; i++) {
+          if (((unknownMask >> i) & 1) !== 0) bits[i] = Value.ERROR;
+          else if (((minCount >> i) & 1) !== 0) bits[i] = Value.TRUE;
+          else bits[i] = Value.FALSE;
+        }
+        drives[0] = Value.fromBits(bits);
+        break;
+      }
+      case 'bit-finder': {
+        const type = attrStr(attrs, 'type', 'low1');
+        const all = netVal(2).getAll();
+        let i: number;
+        if (type === 'high0') {
+          for (i = all.length - 1; i >= 0 && all[i] === Value.TRUE; i--) { /* scan */ }
+        } else if (type === 'low0') {
+          for (i = 0; i < all.length && all[i] === Value.TRUE; i++) { /* scan */ }
+        } else if (type === 'high1') {
+          for (i = all.length - 1; i >= 0 && all[i] === Value.FALSE; i--) { /* scan */ }
+        } else {
+          for (i = 0; i < all.length && all[i] === Value.FALSE; i++) { /* scan */ }
+        }
+        const want = type === 'high0' || type === 'low0' ? Value.FALSE : Value.TRUE;
+        const outW = bitFinderOutWidth(attrs);
+        if (i < 0 || i >= all.length) {
+          drives[0] = Value.FALSE;
+          drives[1] = Value.createKnown(outW, 0);
+        } else if (all[i] === want) {
+          drives[0] = Value.TRUE;
+          drives[1] = Value.createKnown(outW, i);
+        } else {
+          drives[0] = Value.ERROR;
+          drives[1] = Value.createError(outW);
+        }
+        break;
+      }
+      case 'flipflop': {
+        const n = ct.ports.length - 6;
+        const trigger = attrStr(attrs, 'trigger', 'rising');
+        const clockVal = netVal(n);
+        let triggered: boolean;
+        if (isLevelTrigger(trigger)) {
+          triggered = trigger === 'high' ? clockVal === Value.TRUE : clockVal === Value.FALSE;
+        } else {
+          triggered = edgeTrigger(clockVal, trigger, Value.FALSE);
+        }
+        if (m.seqValue === undefined) m.seqValue = Value.FALSE;
+        const inputs: Value[] = [];
+        for (let i = 0; i < n; i++) inputs.push(netVal(i));
+        if (netVal(n + 3) === Value.TRUE) {
+          m.seqValue = Value.FALSE;
+        } else if (netVal(n + 4) === Value.TRUE) {
+          m.seqValue = Value.TRUE;
+        } else if (triggered && netVal(n + 5) !== Value.FALSE) {
+          let newVal: Value;
+          if (def.name === 'D Flip-Flop') {
+            newVal = inputs[0];
+          } else if (def.name === 'T Flip-Flop') {
+            const cur = m.seqValue === Value.UNKNOWN ? Value.FALSE : m.seqValue;
+            newVal = inputs[0] === Value.TRUE ? cur.not() : cur;
+          } else if (def.name === 'J-K Flip-Flop') {
+            if (inputs[0] === Value.FALSE) {
+              newVal = inputs[1] === Value.FALSE ? m.seqValue
+                : inputs[1] === Value.TRUE ? Value.FALSE : Value.UNKNOWN;
+            } else if (inputs[0] === Value.TRUE) {
+              newVal = inputs[1] === Value.FALSE ? Value.TRUE
+                : inputs[1] === Value.TRUE ? m.seqValue.not() : Value.UNKNOWN;
+            } else newVal = Value.UNKNOWN;
+          } else {
+            // S-R Flip-Flop
+            if (inputs[0] === Value.FALSE) {
+              newVal = inputs[1] === Value.FALSE ? m.seqValue
+                : inputs[1] === Value.TRUE ? Value.FALSE : Value.UNKNOWN;
+            } else if (inputs[0] === Value.TRUE) {
+              newVal = inputs[1] === Value.FALSE ? Value.TRUE
+                : inputs[1] === Value.TRUE ? Value.ERROR : Value.UNKNOWN;
+            } else newVal = Value.UNKNOWN;
+          }
+          if (newVal === Value.TRUE || newVal === Value.FALSE) m.seqValue = newVal;
+        }
+        drives[n + 1] = m.seqValue;
+        drives[n + 2] = m.seqValue.not();
+        break;
+      }
+      case 'register': {
+        const w = widthOf(attrs);
+        if (m.regInt === undefined) m.regInt = 0;
+        const trigger = attrStr(attrs, 'trigger', 'rising');
+        const clockVal = netVal(2);
+        let triggered: boolean;
+        if (isLevelTrigger(trigger)) {
+          triggered = trigger === 'high' ? clockVal === Value.TRUE : clockVal === Value.FALSE;
+        } else {
+          triggered = edgeTrigger(clockVal, trigger, Value.FALSE);
+        }
+        if (netVal(3) === Value.TRUE) {
+          m.regInt = 0;
+        } else if (triggered && netVal(4) !== Value.FALSE) {
+          const input = netVal(1);
+          if (input.isFullyDefined()) m.regInt = input.toIntValue();
+        }
+        drives[0] = Value.createKnown(w, m.regInt);
+        break;
+      }
+      case 'counter': {
+        const w = widthOf(attrs);
+        if (m.regInt === undefined) m.regInt = 0;
+        const maxVal = (attrNum(attrs, 'max', 255) | 0) & maskForWidth(w);
+        const trigger = attrStr(attrs, 'trigger', 'rising');
+        const clockVal = netVal(2);
+        const triggered = edgeTrigger(clockVal, trigger, Value.FALSE);
+        if (netVal(3) === Value.TRUE) {
+          m.regInt = 0;
+          m.counterCarry = false;
+        } else {
+          const ld = netVal(4) === Value.TRUE;
+          const ct = netVal(5) !== Value.FALSE;
+          let newVal = m.regInt;
+          if (triggered) {
+            if (ct) {
+              const goal = ld ? 0 : maxVal;
+              if (newVal === goal) {
+                const onGoal = attrStr(attrs, 'ongoal', 'wrap');
+                if (onGoal === 'wrap') newVal = ld ? maxVal : 0;
+                else if (onGoal === 'stay') { /* hold */ }
+                else if (onGoal === 'load') {
+                  const input = netVal(1);
+                  newVal = input.isFullyDefined() ? input.toIntValue() : 0;
+                  if (newVal > maxVal) newVal &= maxVal;
+                } else if (onGoal === 'continue') {
+                  newVal = ld ? newVal - 1 : newVal + 1;
+                } else newVal = ld ? maxVal : 0;
+              } else {
+                newVal = ld ? newVal - 1 : newVal + 1;
+              }
+            } else if (ld) {
+              const input = netVal(1);
+              newVal = input.isFullyDefined() ? input.toIntValue() : 0;
+              if (newVal > maxVal) newVal &= maxVal;
+            }
+            newVal = Value.createKnown(w, newVal).toIntValue();
+            m.regInt = newVal;
+          }
+          m.counterCarry = newVal === (ld && ct ? 0 : maxVal);
+        }
+        drives[0] = Value.createKnown(w, m.regInt);
+        drives[6] = m.counterCarry ? Value.TRUE : Value.FALSE;
+        break;
+      }
+      case 'shift-register': {
+        const w = widthOf(attrs);
+        const len = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'length', 8))));
+        const parallel = attrBool(attrs, 'parallel', true);
+        srEnsure(m, w, len);
+        const trigger = attrStr(attrs, 'trigger', 'rising');
+        const clockVal = netVal(3);
+        const triggered = edgeTrigger(clockVal, trigger, Value.FALSE);
+        if (netVal(4) === Value.TRUE) {
+          srClear(m, w, len);
+        } else if (triggered) {
+          if (parallel && netVal(5) === Value.TRUE) {
+            srClear(m, w, len);
+            for (let i = len - 1; i >= 0; i--) srPush(m, netVal(6 + 2 * i));
+          } else if (netVal(1) !== Value.FALSE) {
+            srPush(m, netVal(2));
+          }
+        }
+        drives[0] = srGet(m, 0);
+        if (parallel) {
+          for (let i = 0; i < len; i++) drives[6 + 2 * i + 1] = srGet(m, len - 1 - i);
+        }
+        break;
+      }
+      case 'random': {
+        const w = widthOf(attrs);
+        if (!m.rand) {
+          m.rand = new JavaRandom();
+          m.rand.reset(attrNum(attrs, 'seed', 0) | 0);
+        }
+        const trigger = attrStr(attrs, 'trigger', 'rising');
+        const clockVal = netVal(1);
+        const triggered = edgeTrigger(clockVal, trigger, Value.FALSE);
+        if (netVal(3) === Value.TRUE) {
+          if (!m.randResetHeld) {
+            m.rand.reset(attrNum(attrs, 'seed', 0) | 0);
+            m.randResetHeld = true;
+          }
+        } else {
+          m.randResetHeld = false;
+          if (triggered && netVal(2) !== Value.FALSE) m.rand.step();
+        }
+        drives[0] = Value.createKnown(w, m.rand.value);
+        break;
+      }
+      case 'ram': {
+        const aw = memAddrBits(attrs);
+        void aw;
+        const dw = memDataBits(attrs);
+        if (!m.memMap) m.memMap = new Map();
+        if (m.memCurrent === undefined) m.memCurrent = -1;
+        const bus = attrStr(attrs, 'bus', 'combined');
+        const asynch = bus === 'asynch';
+        const separate = bus === 'separate';
+        const oeVal = netVal(3);
+        const clkVal = asynch ? Value.FALSE : netVal(5);
+        const triggered = asynch || edgeTrigger(clkVal, 'rising', Value.FALSE);
+        const shouldClear = netVal(4) === Value.TRUE;
+        if (shouldClear) m.memMap.clear();
+        if (netVal(2) === Value.FALSE) {
+          m.memCurrent = -1;
+          drives[0] = Value.createUnknown(dw);
+          break;
+        }
+        const addrVal = netVal(1);
+        if (!addrVal.isFullyDefined()) break;
+        const addr = addrVal.toIntValue();
+        if (addr < 0) break;
+        m.memCurrent = addr;
+        if (!shouldClear && triggered) {
+          const shouldStore = separate ? netVal(6) !== Value.FALSE : oeVal === Value.FALSE;
+          if (shouldStore) {
+            const dataValue = separate ? netVal(7) : netVal(0);
+            memSet(m.memMap, addr, dataValue.toIntValue(), dw);
+          }
+        }
+        drives[0] = oeVal !== Value.FALSE
+          ? Value.createKnown(dw, memGet(m.memMap, addr))
+          : Value.createUnknown(dw);
+        break;
+      }
+      case 'rom': {
+        const dw = memDataBits(attrs);
+        if (m.memCurrent === undefined) m.memCurrent = -1;
+        if (netVal(2) === Value.FALSE) {
+          m.memCurrent = -1;
+          drives[0] = Value.createUnknown(dw);
+          break;
+        }
+        const addrVal = netVal(1);
+        if (!addrVal.isFullyDefined()) break;
+        const addr = addrVal.toIntValue();
+        if (addr < 0) break;
+        m.memCurrent = addr;
+        const parsed = parseMemContents(attrStr(attrs, 'contents', ''));
+        const val = parsed ? memGet(parsed.map, addr) : 0;
+        drives[0] = Value.createKnown(dw, val);
+        break;
+      }
+      case 'joystick': {
+        const bits = Math.max(2, Math.min(5, Math.round(attrNum(attrs, 'bits', 4))));
+        const steps = (1 << bits) - 1;
+        let dx = (m.joyX ?? 0);
+        let dy = (m.joyY ?? 0);
+        dx = Math.trunc(((dx + 14) * steps) / 29) + 1;
+        dy = Math.trunc(((dy + 14) * steps) / 29) + 1;
+        if (bits > 4) {
+          if (dx >= Math.trunc(steps / 2)) dx++;
+          if (dy >= Math.trunc(steps / 2)) dy++;
+        }
+        drives[0] = Value.createKnown(bits, dx);
+        drives[1] = Value.createKnown(bits, dy);
+        break;
+      }
+      case 'keyboard': {
+        const buflen = Math.max(1, Math.min(256, Math.round(attrNum(attrs, 'buflen', 32))));
+        kbdEnsure(m, buflen);
+        const trigger = attrStr(attrs, 'trigger', 'rising');
+        const clockVal = netVal(1);
+        const go = edgeTrigger(clockVal, trigger, Value.UNKNOWN);
+        if (netVal(0) === Value.TRUE) {
+          m.kbdBuf = '';
+          m.kbdCursor = 0;
+        } else if (go && netVal(2) !== Value.FALSE) {
+          if ((m.kbdBuf ?? '').length > 0) {
+            m.kbdBuf = m.kbdBuf!.slice(1);
+            m.kbdCursor = Math.max(0, (m.kbdCursor ?? 0) - 1);
+          }
+        }
+        const front = (m.kbdBuf ?? '').charAt(0);
+        const code = front === '' ? 0 : front.charCodeAt(0) & 0x7f;
+        drives[4] = Value.createKnown(7, code);
+        drives[3] = front !== '' && front !== '\0' ? Value.TRUE : Value.FALSE;
+        break;
+      }
+      case 'seven-segment': {
+        let summary = 0;
+        for (let i = 0; i < 8; i++) if (netVal(i) === Value.TRUE) summary |= 1 << i;
+        m.segSummary = summary;
+        break;
+      }
+      case 'hex-digit': {
+        const v = netVal(0).toIntValue();
+        m.segSummary = hexDigitSummary(v, netVal(1) === Value.TRUE);
+        break;
+      }
+      case 'dot-matrix': {
+        const rows = dotMatrixRows(attrs);
+        const cols = dotMatrixCols(attrs);
+        const tick = memory.ticks ?? 0;
+        const persist = tick + Math.max(0, Math.round(attrNum(attrs, 'persist', 0)));
+        dotEnsure(m, rows, cols, tick);
+        const type = attrStr(attrs, 'inputtype', 'column');
+        if (type === 'row') {
+          for (let i = 0; i < rows; i++) {
+            const vals = netVal(i).getAll();
+            const idxs: number[] = [];
+            let g = (i + 1) * cols - 1;
+            for (let j = 0; j < vals.length; j++) { idxs.push(g); g -= 1; }
+            dotSetCells(m, idxs, vals, persist);
+          }
+        } else if (type === 'column') {
+          for (let i = 0; i < cols; i++) {
+            const vals = netVal(i).getAll();
+            const idxs: number[] = [];
+            let g = (rows - 1) * cols + i;
+            for (let j = 0; j < vals.length; j++) { idxs.push(g); g -= cols; }
+            dotSetCells(m, idxs, vals, persist);
+          }
+        } else {
+          // select
+          if (ct.ports.length >= 2) {
+            const rowVals = netVal(1).getAll();
+            const colVals = netVal(0).getAll();
+            const idxs: number[] = [];
+            const vals: Value[] = [];
+            let g = 0;
+            for (let i = rowVals.length - 1; i >= 0; i--) {
+              const wholeRow = rowVals[i];
+              for (let j = colVals.length - 1; j >= 0; j--, g++) {
+                idxs.push(g);
+                if (wholeRow === Value.TRUE) vals.push(colVals[colVals.length - 1 - j]);
+                else vals.push(wholeRow === Value.FALSE ? Value.FALSE : Value.ERROR);
+              }
+            }
+            dotSetCells(m, idxs, vals, persist);
+          } else if (rows === 1) {
+            const vals = netVal(0).getAll();
+            const idxs: number[] = [];
+            let g = cols - 1;
+            for (let j = 0; j < vals.length; j++) { idxs.push(g); g -= 1; }
+            dotSetCells(m, idxs, vals, persist);
+          } else if (cols === 1) {
+            const vals = netVal(0).getAll();
+            const idxs: number[] = [];
+            let g = (rows - 1) * cols;
+            for (let j = 0; j < vals.length; j++) { idxs.push(g); g -= cols; }
+            dotSetCells(m, idxs, vals, persist);
+          }
+        }
+        break;
+      }
+      case 'tty': {
+        const rows = Math.max(1, Math.min(48, Math.round(attrNum(attrs, 'rows', 8))));
+        const cols = Math.max(1, Math.min(120, Math.round(attrNum(attrs, 'cols', 32))));
+        ttyEnsure(m, rows, cols);
+        const trigger = attrStr(attrs, 'trigger', 'rising');
+        const clockVal = netVal(1);
+        const go = edgeTrigger(clockVal, trigger, Value.UNKNOWN);
+        if (netVal(0) === Value.TRUE) {
+          m.ttyCommitted = new Array(Math.max(0, rows - 1)).fill('');
+          m.ttyLastRow = '';
+          m.ttyRow = 0;
+        } else if (go && netVal(2) !== Value.FALSE) {
+          const input = netVal(3);
+          const ch = input.isFullyDefined() ? String.fromCharCode(input.toIntValue() & 0xffff) : '?';
+          ttyAddChar(m, ch, cols);
+        }
+        break;
+      }
       default:
         break;
     }
@@ -539,20 +1725,136 @@ function evaluateComponents(
 
 function combineNets(topo: Topology, drive: (Value | null)[][]): Value[] {
   const values: Value[] = new Array(topo.nets.length);
+  if (topo.bitLinks.length === 0) {
+    for (const net of topo.nets) {
+      if (!net.hasThreads) {
+        values[net.id] = Value.NIL;
+        continue;
+      }
+      let base = Value.createUnknown(net.width);
+      for (const ref of net.portRefs) {
+        const d = drive[ref.compIndex]?.[ref.portIndex];
+        if (d != null) base = base.combine(d);
+      }
+      if (net.hasPull && net.pull !== Value.UNKNOWN) base = pullNetValue(base, net.pull);
+      values[net.id] = base;
+    }
+    return values;
+  }
+  // Bit-level clusters: union-find over (net, bit) joined by splitter routes.
+  const baseOf: number[] = new Array(topo.nets.length + 1);
+  let total = 0;
+  for (let i = 0; i < topo.nets.length; i++) {
+    baseOf[i] = total;
+    const net = topo.nets[i];
+    total += net.hasThreads ? net.width : 0;
+  }
+  baseOf[topo.nets.length] = total;
+  const parent: number[] = Array.from({ length: total }, (_, i) => i);
+  const findNode = (x: number): number => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    let cur = x;
+    while (parent[cur] !== cur) {
+      const nxt = parent[cur];
+      parent[cur] = r;
+      cur = nxt;
+    }
+    return r;
+  };
+  for (const link of topo.bitLinks) {
+    const a = baseOf[link.fromNet] + link.fromBit;
+    const b = baseOf[link.toNet] + link.toBit;
+    if (a < 0 || b < 0 || a >= total || b >= total) continue;
+    const ra = findNode(a);
+    const rb = findNode(b);
+    if (ra !== rb) parent[ra] = rb;
+  }
+  const combined = new Map<number, Value>();
+  for (let nid = 0; nid < topo.nets.length; nid++) {
+    const net = topo.nets[nid];
+    if (!net.hasThreads) continue;
+    for (let bit = 0; bit < net.width; bit++) {
+      const node = baseOf[nid] + bit;
+      const root = findNode(node);
+      let acc = combined.get(root) ?? Value.UNKNOWN;
+      for (const ref of net.portRefs) {
+        const d = drive[ref.compIndex]?.[ref.portIndex];
+        if (d == null || d.width === 0) continue;
+        const bitVal = bit < d.width ? d.get(bit) : Value.ERROR;
+        acc = acc.combine(bitVal);
+      }
+      combined.set(root, acc);
+    }
+  }
   for (const net of topo.nets) {
     if (!net.hasThreads) {
       values[net.id] = Value.NIL;
       continue;
     }
-    let base = Value.createUnknown(net.width);
-    for (const ref of net.portRefs) {
-      const d = drive[ref.compIndex]?.[ref.portIndex];
-      if (d != null) base = base.combine(d);
+    if (net.width === 1) {
+      let v = combined.get(findNode(baseOf[net.id])) ?? Value.UNKNOWN;
+      if (net.hasPull && net.pull !== Value.UNKNOWN && v === Value.UNKNOWN) v = net.pull;
+      values[net.id] = v;
+      continue;
     }
-    if (net.hasPull && net.pull !== Value.UNKNOWN) base = pullNetValue(base, net.pull);
-    values[net.id] = base;
+    const bits: Value[] = new Array(net.width);
+    for (let bit = 0; bit < net.width; bit++) {
+      let v = combined.get(findNode(baseOf[net.id] + bit)) ?? Value.UNKNOWN;
+      if (net.hasPull && net.pull !== Value.UNKNOWN && v === Value.UNKNOWN) v = net.pull;
+      bits[bit] = v;
+    }
+    values[net.id] = Value.fromBits(bits);
   }
   return values;
+}
+
+/** Clock port index for edge-triggered sequential components (-1 = none). */
+function seqClockPort(ct: CompTopo): number {
+  const attrs = ct.comp.attrs;
+  switch (ct.def.kind) {
+    case 'flipflop': {
+      const trigger = attrStr(attrs, 'trigger', 'rising');
+      if (isLevelTrigger(trigger)) return -1;
+      return ct.ports.length - 6;
+    }
+    case 'register': {
+      const trigger = attrStr(attrs, 'trigger', 'rising');
+      return isLevelTrigger(trigger) ? -1 : 2;
+    }
+    case 'counter':
+      return 2;
+    case 'shift-register':
+      return 3;
+    case 'random':
+      return 1;
+    case 'ram':
+      return attrStr(attrs, 'bus', 'combined') === 'asynch' ? -1 : 5;
+    case 'keyboard':
+      return 1;
+    case 'tty':
+      return 1;
+    default:
+      return -1;
+  }
+}
+
+function hasPendingEdge(
+  topo: Topology, netValues: Value[], prevClocks: Map<string, Value>, committed: Set<string>,
+): boolean {
+  for (const ct of topo.comps) {
+    const portIdx = seqClockPort(ct);
+    if (portIdx < 0) continue;
+    if (committed.has(ct.comp.id)) continue;
+    const port = ct.ports[portIdx];
+    if (!port) continue;
+    const cur = netValues[port.net] ?? Value.NIL;
+    const trigger = attrStr(ct.comp.attrs, 'trigger', 'rising');
+    const init = ct.def.kind === 'keyboard' || ct.def.kind === 'tty' ? Value.UNKNOWN : Value.FALSE;
+    const old = prevClocks.get(ct.comp.id) ?? init;
+    if (edgeBetween(old, cur, trigger)) return true;
+  }
+  return false;
 }
 
 /** Run (or re-run) the simulation to a fixed point. */
@@ -562,44 +1864,103 @@ export function runSimulation(
   options: Record<string, string>,
 ): SimState {
   const gateError = (options.gateUndefined ?? 'ignore') === 'error';
-  const helpers: EvalHelpers = { memory, gateError };
+  // Snapshot committed clock inputs from the previous run; edges are detected
+  // against this snapshot and applied at most once per run. At the end of the
+  // run the stored clocks advance to the final converged values (so falling
+  // transitions with no commit pass are not lost).
+  const prevClocks = new Map<string, Value>();
+  for (const ct of topo.comps) {
+    if (seqClockPort(ct) < 0) continue;
+    const m = memory.comps[ct.comp.id];
+    if (ct.def.kind === 'keyboard') prevClocks.set(ct.comp.id, m?.kbdLastClock ?? Value.UNKNOWN);
+    else if (ct.def.kind === 'tty') prevClocks.set(ct.comp.id, m?.ttyLastClock ?? Value.UNKNOWN);
+    else prevClocks.set(ct.comp.id, m?.seqClock ?? Value.FALSE);
+  }
+  const committed = new Set<string>();
+  const holdHelpers: EvalHelpers = { memory, gateError, edgeArmed: false, prevClocks, committed };
+  const commitHelpers: EvalHelpers = { memory, gateError, edgeArmed: true, prevClocks, committed };
   let netValues: Value[] = topo.nets.map((n) =>
     n.hasThreads ? Value.createUnknown(n.width) : Value.NIL,
   );
   let drive: (Value | null)[][] = [];
   let iterations = 0;
   let oscillating = false;
-  let converged = false;
   const seen = new Set<string>();
 
-  for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
-    iterations = iter + 1;
-    drive = evaluateComponents(topo, netValues, helpers);
-    const next = combineNets(topo, drive);
-    let same = next.length === netValues.length;
-    if (same) {
-      for (let i = 0; i < next.length; i++) {
-        if (!next[i].equals(netValues[i])) {
-          same = false;
-          break;
+  const iterateFixed = (
+    helpers: EvalHelpers,
+    starting: Value[],
+  ): { values: Value[]; drive: (Value | null)[][]; oscillating: boolean; iters: number } => {
+    let values = starting;
+    let drv: (Value | null)[][] = [];
+    let osc = false;
+    let conv = false;
+    const localSeen = new Set<string>();
+    let iters = 0;
+    for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
+      iters = iter + 1;
+      drv = evaluateComponents(topo, values, helpers);
+      const next = combineNets(topo, drv);
+      let same = next.length === values.length;
+      if (same) {
+        for (let i = 0; i < next.length; i++) {
+          if (!next[i].equals(values[i])) { same = false; break; }
         }
       }
+      if (same) {
+        conv = true;
+        values = next;
+        break;
+      }
+      const sig = next.map(valueSig).join('|');
+      if (localSeen.has(sig)) {
+        osc = true;
+        values = next;
+        break;
+      }
+      localSeen.add(sig);
+      values = next;
     }
-    if (same) {
-      converged = true;
-      netValues = next;
+    if (!conv && !osc) osc = true;
+    return { values, drive: drv, oscillating: osc, iters };
+  };
+
+  for (let phase = 0; phase < 64; phase++) {
+    const hold = iterateFixed(holdHelpers, netValues);
+    iterations += hold.iters;
+    netValues = hold.values;
+    drive = hold.drive;
+    if (hold.oscillating) {
+      oscillating = true;
       break;
     }
-    const sig = next.map(valueSig).join('|');
+    if (!hasPendingEdge(topo, netValues, prevClocks, committed)) break;
+    // Commit pass: apply each pending clock edge exactly once against the
+    // converged inputs, advancing every sequential component's stored clock.
+    drive = evaluateComponents(topo, netValues, commitHelpers);
+    netValues = combineNets(topo, drive);
+    const sig = netValues.map(valueSig).join('|') + '#' +
+      topo.comps.map((ct) => seqSigOf(memory.comps[ct.comp.id])).join(';');
     if (seen.has(sig)) {
       oscillating = true;
-      netValues = next;
       break;
     }
     seen.add(sig);
-    netValues = next;
+    if (phase === 63) oscillating = true;
   }
-  if (!converged && !oscillating) oscillating = true;
+
+  // Advance stored clocks to the final converged inputs.
+  for (const ct of topo.comps) {
+    const portIdx = seqClockPort(ct);
+    if (portIdx < 0) continue;
+    const port = ct.ports[portIdx];
+    if (!port) continue;
+    const cur = netValues[port.net] ?? Value.NIL;
+    const m = memFor(memory, ct.comp.id);
+    if (ct.def.kind === 'keyboard') m.kbdLastClock = cur;
+    else if (ct.def.kind === 'tty') m.ttyLastClock = cur;
+    else m.seqClock = cur;
+  }
 
   return { topo, values: netValues, memory, drive, oscillating, iterations };
 }
@@ -607,7 +1968,7 @@ export function runSimulation(
 /** Advance all clocks by one tick (updates memory.ticks and clock state). */
 export function advanceTick(topo: Topology, memory: SimMemory): boolean {
   memory.ticks = (memory.ticks ?? 0) + 1;
-  let changed = false;
+  let changed = topo.comps.some((ct) => ct.def.kind === 'dot-matrix');
   for (const ct of topo.comps) {
     if (ct.def.kind !== 'clock') continue;
     const attrs = ct.comp.attrs;
@@ -634,7 +1995,13 @@ export function advanceTick(topo: Topology, memory: SimMemory): boolean {
 export type PokeToken =
   | { kind: 'button'; compId: string }
   | { kind: 'clock'; compId: string }
-  | { kind: 'pin'; compId: string; bit: number };
+  | { kind: 'pin'; compId: string; bit: number }
+  | { kind: 'seq'; compId: string }
+  | { kind: 'joystick'; compId: string }
+  | { kind: 'shiftreg'; compId: string; stage: number }
+  | { kind: 'mem'; compId: string; addr: number }
+  | { kind: 'focus'; compId: string }
+  | { kind: 'kbd'; compId: string };
 
 /** PinPoker.getBit: which bit of an input pin lies under a local point. */
 export function pinBitAt(attrs: Record<string, AttrValue>, localX: number, localY: number): number {
@@ -647,6 +2014,118 @@ export function pinBitAt(attrs: Record<string, AttrValue>, localX: number, local
   return bit < 0 || bit >= width ? -1 : bit;
 }
 
+/** Whether the Poke tool can engage this component kind. */
+export function isPokeableKind(ct: CompTopo): boolean {
+  switch (ct.def.kind) {
+    case 'button':
+    case 'clock':
+    case 'pin':
+    case 'flipflop':
+    case 'register':
+    case 'counter':
+    case 'shift-register':
+    case 'ram':
+    case 'rom':
+    case 'joystick':
+    case 'keyboard':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function flipFlopInsideCircle(localX: number, localY: number): boolean {
+  const dx = localX - -20;
+  const dy = localY - 10;
+  return dx * dx + dy * dy < 64;
+}
+
+function shiftRegStageAt(ct: CompTopo, localX: number, localY: number): number {
+  const attrs = ct.comp.attrs;
+  const len = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'length', 8))));
+  if (!attrBool(attrs, 'parallel', true) || widthOf(attrs) > 4) return -1;
+  const bds = ct.def.bounds(attrs);
+  let y = bds.y;
+  const label = attrStr(attrs, 'label', '');
+  if (!label) y += Math.floor(bds.h / 2);
+  else y += Math.floor((3 * bds.h) / 4);
+  const dy = localY - y;
+  if (dy <= -6 || dy >= 8) return -1;
+  const x = localX - (bds.x + 15);
+  if (x < 0 || x >= len * 10) return -1;
+  return Math.floor(x / 10);
+}
+
+/** MemState.getAddressAt for local (bounds-relative) coordinates. */
+export function memAddressAtPoint(
+  attrs: Record<string, AttrValue>, scroll: number, x: number, y: number,
+): number {
+  const aw = memAddrBits(attrs);
+  const dw = memDataBits(attrs);
+  const cols = memDisplayColumns(aw, dw);
+  const boxX = aw <= 12 ? 40 : 60;
+  const boxW = aw <= 12 ? 80 : 65;
+  if (x < boxX || x >= boxX + boxW || y <= 5 || y >= 5 + 4 * 15) return -1;
+  const col = Math.floor((x - boxX) / Math.floor(boxW / cols));
+  const row = Math.floor((y - 5) / 15);
+  const ret = Math.floor(scroll / cols) * cols + cols * row + col;
+  const last = 2 ** aw - 1;
+  return ret <= last ? ret : last;
+}
+
+/** MemState.getBounds for an address (offset coords; addr<0 = scroll box). */
+export function memEntryRect(
+  attrs: Record<string, AttrValue>, scroll: number, addr: number,
+): { x: number; y: number; w: number; h: number } {
+  const aw = memAddrBits(attrs);
+  const dw = memDataBits(attrs);
+  const cols = memDisplayColumns(aw, dw);
+  const bds = { x: -140, y: -40 };
+  const boxX = bds.x + (aw <= 12 ? 40 : 60);
+  const boxW = aw <= 12 ? 80 : 65;
+  if (addr < 0) {
+    const addrLen = Math.ceil(dw / 4);
+    const width = 10 * addrLen;
+    return { x: boxX - width, y: bds.y + 5, w: width, h: 15 };
+  }
+  const topRow = Math.floor(scroll / cols);
+  const row = Math.floor(addr / cols);
+  const col = addr - row * cols;
+  return {
+    x: boxX + Math.floor((boxW * col) / cols),
+    y: bds.y + 5 + 15 * (row - topRow),
+    w: Math.floor(boxW / cols),
+    h: 15,
+  };
+}
+
+function memScrollToShow(m: CompMemory, addr: number, cols: number, aw: number): void {
+  const last = 2 ** aw - 1;
+  if (addr < 0 || addr > last) return;
+  const aligned = Math.floor(addr / cols) * cols;
+  const curTop = Math.floor((m.memScroll ?? 0) / cols) * cols;
+  if (aligned < curTop) {
+    m.memScroll = aligned;
+  } else if (aligned >= curTop + 4 * cols) {
+    m.memScroll = Math.max(0, aligned - 3 * cols);
+  }
+}
+
+/** Update joystick position from a local point (Joystick.Poker drag). */
+export function updateJoystickDrag(
+  ct: CompTopo, localX: number, localY: number, memory: SimMemory,
+): boolean {
+  const m = memFor(memory, ct.comp.id);
+  let dx = Math.round(localX + 15);
+  let dy = Math.round(localY - 5);
+  dx = Math.max(-14, Math.min(14, dx));
+  dy = Math.max(-14, Math.min(14, dy));
+  const changed = m.joyX !== dx || m.joyY !== dy;
+  m.joyX = dx;
+  m.joyY = dy;
+  return changed;
+}
+
 /** Handle a press with the Poke tool at local coordinates; returns a release token. */
 export function pokePress(
   ct: CompTopo,
@@ -656,20 +2135,65 @@ export function pokePress(
 ): PokeToken | null {
   const def = ct.def;
   const attrs = ct.comp.attrs;
-  if (def.kind !== 'button' && def.kind !== 'clock' && def.kind !== 'pin') return null;
+  if (!isPokeableKind(ct)) return null;
   const bds = def.bounds(attrs);
   if (!boundsContains(bds, localX, localY)) return null;
+  const m = memFor(memory, ct.comp.id);
 
   if (def.kind === 'button') {
-    const m = memFor(memory, ct.comp.id);
     m.pressed = true;
     return { kind: 'button', compId: ct.comp.id };
   }
   if (def.kind === 'clock') {
     return { kind: 'clock', compId: ct.comp.id };
   }
-  const bit = pinBitAt(attrs, localX, localY);
-  return { kind: 'pin', compId: ct.comp.id, bit };
+  if (def.kind === 'pin') {
+    const bit = pinBitAt(attrs, localX, localY);
+    return { kind: 'pin', compId: ct.comp.id, bit };
+  }
+  if (def.kind === 'flipflop') {
+    if (!flipFlopInsideCircle(localX, localY)) return null;
+    if (m.seqValue === undefined) m.seqValue = Value.FALSE;
+    return { kind: 'seq', compId: ct.comp.id };
+  }
+  if (def.kind === 'joystick') {
+    updateJoystickDrag(ct, localX, localY, memory);
+    return { kind: 'joystick', compId: ct.comp.id };
+  }
+  if (def.kind === 'register' || def.kind === 'counter') {
+    if (m.regInt === undefined) m.regInt = 0;
+    return { kind: 'focus', compId: ct.comp.id };
+  }
+  if (def.kind === 'shift-register') {
+    const stage = shiftRegStageAt(ct, localX, localY);
+    if (stage < 0) return null;
+    const w = widthOf(attrs);
+    const len = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'length', 8))));
+    srEnsure(m, w, len);
+    m.pokeStage = stage;
+    return { kind: 'shiftreg', compId: ct.comp.id, stage };
+  }
+  if (def.kind === 'ram' || def.kind === 'rom') {
+    if (m.memCurrent === undefined) m.memCurrent = -1;
+    if (m.memScroll === undefined) m.memScroll = 0;
+    const addr = memAddressAtPoint(attrs, m.memScroll, localX - bds.x, localY - bds.y);
+    m.memCursor = addr;
+    if (addr >= 0) {
+      if (def.kind === 'ram') {
+        if (!m.memMap) m.memMap = new Map();
+        m.memPokeVal = memGet(m.memMap, addr);
+      } else {
+        const parsed = parseMemContents(attrStr(attrs, 'contents', ''));
+        m.memPokeVal = parsed ? memGet(parsed.map, addr) : 0;
+      }
+    }
+    return { kind: 'mem', compId: ct.comp.id, addr };
+  }
+  if (def.kind === 'keyboard') {
+    kbdEnsure(m, Math.max(1, Math.min(256, Math.round(attrNum(attrs, 'buflen', 32)))));
+    return { kind: 'kbd', compId: ct.comp.id };
+  }
+  return null;
 }
 
 /**
@@ -700,6 +2224,35 @@ export function releasePoke(
     m.clicks += 1;
     return true;
   }
+  if (token.kind === 'seq') {
+    if (!flipFlopInsideCircle(localX, localY)) return false;
+    if (m.seqValue === undefined) m.seqValue = Value.FALSE;
+    m.seqValue = m.seqValue.not();
+    return true;
+  }
+  if (token.kind === 'joystick') {
+    const was = (m.joyX ?? 0) !== 0 || (m.joyY ?? 0) !== 0;
+    m.joyX = 0;
+    m.joyY = 0;
+    return was;
+  }
+  if (token.kind === 'shiftreg') {
+    const w = widthOf(attrs);
+    const len = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'length', 8))));
+    srEnsure(m, w, len);
+    if (w === 1) {
+      const stage = shiftRegStageAt(ct, localX, localY);
+      if (stage !== token.stage) return false;
+      const idx = len - 1 - token.stage;
+      const v = srGet(m, idx);
+      srSet(m, idx, v === Value.FALSE ? Value.TRUE : Value.FALSE);
+      return true;
+    }
+    return false;
+  }
+  if (token.kind === 'focus' || token.kind === 'kbd' || token.kind === 'mem') {
+    return false;
+  }
   if (token.kind === 'pin') {
     const width = widthOf(attrs);
     const bit = pinBitAt(attrs, localX, localY);
@@ -717,6 +2270,143 @@ export function releasePoke(
     m.intended = st.intended.set(bit, next);
     return true;
   }
+  return false;
+}
+
+/**
+ * Route a key press to the focused poke target (Register/Counter hex
+ * pokers, Shift Register stages, RAM data/address pokers, Keyboard buffer).
+ * `key` is KeyboardEvent.key. Returns true if simulation memory changed.
+ * (ROM contents edits go through the project mutation path in AppState.)
+ */
+export function pokeKeyInput(
+  ct: CompTopo,
+  key: string,
+  memory: SimMemory,
+): boolean {
+  const def = ct.def;
+  const attrs = ct.comp.attrs;
+  const m = memFor(memory, ct.comp.id);
+  const hexDigit = key.length === 1 ? parseInt(key, 16) : NaN;
+  const isHex = key.length === 1 && Number.isFinite(hexDigit) && /^[0-9a-fA-F]$/.test(key);
+
+  if (def.kind === 'register' || def.kind === 'counter') {
+    if (!isHex) return false;
+    if (m.regInt === undefined) m.regInt = 0;
+    const w = widthOf(attrs);
+    m.regInt = ((m.regInt * 16 + hexDigit) & maskForWidth(w)) | 0;
+    return true;
+  }
+
+  if (def.kind === 'shift-register') {
+    const len = Math.max(1, Math.min(32, Math.round(attrNum(attrs, 'length', 8))));
+    const w = widthOf(attrs);
+    srEnsure(m, w, len);
+    if (m.pokeStage === undefined) return false;
+    if (key === ' ') {
+      if (m.pokeStage >= len - 1) return false;
+      m.pokeStage++;
+      return true;
+    }
+    if (key === 'Backspace') {
+      if (m.pokeStage <= 0) return false;
+      m.pokeStage--;
+      return true;
+    }
+    if (!isHex) return false;
+    if ((hexDigit & ~maskForWidth(w)) !== 0) return false;
+    const idx = len - 1 - m.pokeStage;
+    const v = Value.createKnown(w, hexDigit);
+    if (srGet(m, idx).equals(v)) return false;
+    srSet(m, idx, v);
+    return true;
+  }
+
+  if (def.kind === 'ram') {
+    const aw = memAddrBits(attrs);
+    const dw = memDataBits(attrs);
+    const cols = memDisplayColumns(aw, dw);
+    const last = 2 ** aw - 1;
+    if (!m.memMap) m.memMap = new Map();
+    if (m.memScroll === undefined) m.memScroll = 0;
+    if (m.memCursor === undefined || m.memCursor < 0) {
+      // AddrPoker: edit scroll position.
+      if (isHex) {
+        m.memScroll = ((m.memScroll * 16 + hexDigit) & last) | 0;
+        return true;
+      }
+      if (key === ' ') { m.memScroll += 3 * cols; return true; }
+      if (key === 'Enter') { m.memScroll += cols; return true; }
+      if (key === 'Backspace' || key === 'Delete') {
+        m.memScroll = Math.max(0, m.memScroll - cols);
+        return true;
+      }
+      return false;
+    }
+    // DataPoker
+    const cursor = m.memCursor;
+    if (isHex) {
+      if (m.memPokeVal === undefined) m.memPokeVal = memGet(m.memMap, cursor);
+      m.memPokeVal = m.memPokeVal * 16 + hexDigit;
+      memSet(m.memMap, cursor, m.memPokeVal, dw);
+      return true;
+    }
+    let next: number | null = null;
+    if (key === ' ' || key === 'Tab') next = cursor + 1;
+    else if (key === 'Enter') next = cursor + cols;
+    else if (key === 'Backspace' || key === 'Delete') next = cursor - 1;
+    if (next === null || next < 0 || next > last) return false;
+    m.memCursor = next;
+    memScrollToShow(m, next, cols, aw);
+    m.memPokeVal = memGet(m.memMap, next);
+    return true;
+  }
+
+  if (def.kind === 'keyboard') {
+    const buflen = Math.max(1, Math.min(256, Math.round(attrNum(attrs, 'buflen', 32))));
+    kbdEnsure(m, buflen);
+    const buf = m.kbdBuf ?? '';
+    const cursor = m.kbdCursor ?? 0;
+    if (key === 'Delete') {
+      if (cursor >= buf.length) return false;
+      m.kbdBuf = buf.slice(0, cursor) + buf.slice(cursor + 1);
+      return true;
+    }
+    if (key === 'ArrowLeft') {
+      if (cursor <= 0) return false;
+      m.kbdCursor = cursor - 1;
+      return true;
+    }
+    if (key === 'ArrowRight') {
+      if (cursor >= buf.length) return false;
+      m.kbdCursor = cursor + 1;
+      return true;
+    }
+    if (key === 'Home') {
+      if (cursor === 0) return false;
+      m.kbdCursor = 0;
+      return true;
+    }
+    if (key === 'End') {
+      if (cursor >= buf.length) return false;
+      m.kbdCursor = buf.length;
+      return true;
+    }
+    let ch: string | null = null;
+    if (key === 'Backspace') ch = '\b';
+    else if (key === 'Enter') ch = '\n';
+    else if (key.length === 1) {
+      const code = key.charCodeAt(0);
+      const isControl = code < 32 || code === 127;
+      if (!isControl || key === '\b' || key === '\n' || key === '\f') ch = key;
+    }
+    if (ch === null) return false;
+    if (buf.length >= buflen) return false;
+    m.kbdBuf = buf.slice(0, cursor) + ch + buf.slice(cursor);
+    m.kbdCursor = cursor + 1;
+    return true;
+  }
+
   return false;
 }
 

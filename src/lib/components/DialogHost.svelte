@@ -73,14 +73,15 @@
         <div class="dlg-body about-body">
           <img class="about-icon px" src="/img/logisim-icon-48.png" width="48" height="48" alt="" />
           <div class="about-text">
-            <h2>MahdiLogisim <span>0.2.0 — Milestone 1</span></h2>
+            <h2>MahdiLogisim <span>0.3.0 — Milestone 2</span></h2>
             <p>
               A browser rebuild of Logisim 2.7.2 for Al-Safwa University — Computer Techniques
               Engineering. Design and simulate logic circuits on desktop, Android and iPhone.
             </p>
             <p class="muted">
-              Milestone 1 includes gates, I/O pins, LED, clock, constant, power, ground, pull
-              resistor, wiring, simulation, undo/redo and Logisim <code>.circ</code> files.
+              Milestone 2 adds the full libraries: splitters, tunnels, transistors, controlled
+              buffers, plexers, arithmetic, flip-flops, registers, counters, RAM/ROM and the
+              keyboard, displays, LED matrix and TTY — on top of the Milestone 1 core.
             </p>
             <p class="muted">
               Based on Logisim by Carl Burch and contributors. Free software under the GNU GPL v2.
