@@ -20,6 +20,35 @@
   let resizing = $state(false);
   let zoomListOpen = $state(false);
 
+  // ---- One-time phone install banner (Milestone 4 polish) ----
+  const INSTALL_SEEN_KEY = 'mahdilogisim.installPromptSeen';
+  let installBanner = $state(false);
+  const isIOS =
+    typeof navigator !== 'undefined' && /iphone|ipad|ipod/i.test(navigator.userAgent);
+  function installSeen(): boolean {
+    try {
+      return localStorage.getItem(INSTALL_SEEN_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+  function markInstallSeen() {
+    try {
+      localStorage.setItem(INSTALL_SEEN_KEY, '1');
+    } catch {
+      /* storage unavailable */
+    }
+  }
+  function dismissInstall() {
+    installBanner = false;
+    markInstallSeen();
+  }
+  async function installFromBanner() {
+    installBanner = false;
+    markInstallSeen();
+    await app.installApp();
+  }
+
   $effect(() => {
     document.title = app.windowTitle;
   });
@@ -130,6 +159,23 @@
     };
     update();
     mq.addEventListener('change', update);
+
+    // Show the install banner once (phone and desktop, not already installed).
+    let installTimer: ReturnType<typeof setTimeout> | undefined;
+    const navStandalone = (navigator as { standalone?: boolean }).standalone === true;
+    const isStandalone =
+      navStandalone || window.matchMedia('(display-mode: standalone)').matches;
+    if (!installSeen() && !isStandalone) {
+      installTimer = setTimeout(() => {
+        installBanner = true;
+        markInstallSeen();
+      }, 1200);
+    }
+    const onInstalled = () => {
+      installBanner = false;
+      markInstallSeen();
+    };
+    window.addEventListener('appinstalled', onInstalled);
 
     // The app has its own context menu: suppress the browser menu everywhere
     // except inside editable text fields.
@@ -307,6 +353,8 @@
       mq.removeEventListener('change', update);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('contextmenu', onContext);
+      window.removeEventListener('appinstalled', onInstalled);
+      if (installTimer !== undefined) clearTimeout(installTimer);
     };
   });
 </script>
@@ -497,6 +545,28 @@
   </div>
 {/if}
 
+{#if installBanner}
+  <div class="install-banner" role="dialog" aria-label="Install MahdiLogisim">
+    <img class="install-icon" src="/img/pwa-192.png" alt="" width="44" height="44" />
+    <div class="install-texts">
+      <div class="install-title">Install MahdiLogisim</div>
+      <div class="install-sub">
+        {#if app.installAvailable}
+          Add it to your home screen{isMobile ? '' : ' / desktop'} for offline, full-screen use.
+        {:else if isIOS}
+          Tap Share, then “Add to Home Screen”.
+        {:else}
+          Open your browser menu and choose “Install app”.
+        {/if}
+      </div>
+    </div>
+    {#if app.installAvailable}
+      <button type="button" class="install-btn" onclick={installFromBanner}>Install</button>
+    {/if}
+    <button type="button" class="install-x" aria-label="Dismiss" onclick={dismissInstall}>×</button>
+  </div>
+{/if}
+
 <DialogHost />
 
 {#if app.toast}
@@ -682,6 +752,88 @@
     display: flex;
     align-items: stretch;
     gap: 3px;
+  }
+
+  .install-banner {
+    position: fixed;
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(440px, calc(100vw - 24px));
+    bottom: calc(60px + env(safe-area-inset-bottom));
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 10px 12px 14px;
+    background: #ffffff;
+    border: 1px solid #707070;
+    border-radius: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    font-family: Tahoma, 'Segoe UI', Verdana, sans-serif;
+    animation: install-in 0.35s ease-out;
+  }
+
+  @keyframes install-in {
+    from {
+      opacity: 0;
+      transform: translate(-50%, 14px);
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+  }
+
+  .install-icon {
+    flex: none;
+    border-radius: 10px;
+  }
+
+  .install-texts {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .install-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: #000000;
+  }
+
+  .install-sub {
+    font-size: 12px;
+    color: #444444;
+    line-height: 1.35;
+  }
+
+  .install-btn {
+    flex: none;
+    height: 36px;
+    padding: 0 16px;
+    border: 1px solid #005a9e;
+    border-radius: 6px;
+    background: #0078d7;
+    color: #ffffff;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .install-btn:active {
+    background: #005a9e;
+  }
+
+  .install-x {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: #555555;
+    font-family: inherit;
+    font-size: 20px;
+    line-height: 1;
   }
 
   .m-zbtn,
