@@ -1278,6 +1278,11 @@
       if (e.button !== 0) return;
     }
 
+    // Tapping/clicking outside the inline text editor commits it. Doing this
+    // explicitly matters on touch: the preventDefault below would otherwise
+    // keep the textarea focused (and the soft keyboard open) forever.
+    if (editingText) commitTextEdit();
+
     e.preventDefault();
     try {
       canvas.setPointerCapture(e.pointerId);
