@@ -2739,6 +2739,20 @@ export function paintAppearanceSpec(
       ctx.strokeStyle = '#ff0000';
       ctx.lineWidth = 1;
       ctx.strokeRect(b.x - 1, b.y - 1, b.w + 2, b.h + 2);
+      if (s.type !== 'port') {
+        const hs = 6;
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#ff0000';
+        for (const [cx, cy] of [
+          [b.x, b.y],
+          [b.x + b.w, b.y],
+          [b.x, b.y + b.h],
+          [b.x + b.w, b.y + b.h],
+        ]) {
+          ctx.fillRect(cx - hs / 2, cy - hs / 2, hs, hs);
+          ctx.strokeRect(cx - hs / 2, cy - hs / 2, hs, hs);
+        }
+      }
     }
   });
 }

@@ -73,6 +73,8 @@
   let appearPreview = $state<{ index: number; shape: AppearShape } | null>(null);
   let appearCreate = $state<{ type: 'rect' | 'oval' | 'line'; start: Pt; cur: Pt } | null>(null);
   let appearDrag: { index: number; startX: number; startY: number; orig: AppearShape; moved: boolean } | null = null;
+  type AppearCorner = 'nw' | 'ne' | 'sw' | 'se';
+  let appearResize: { index: number; corner: AppearCorner; startX: number; startY: number; orig: AppearShape; moved: boolean } | null = null;
 
   interface CtxItem {
     label?: string;
@@ -228,6 +230,65 @@
     return -1;
   }
 
+  /** Produce a resized copy of a shape by dragging one bbox corner to (nx,ny). */
+  function resizeShape(orig: AppearShape, corner: AppearCorner, nx: number, ny: number): AppearShape {
+    const b = appearShapeBBox(orig);
+    let L = b.x;
+    let T = b.y;
+    let R = b.x + b.w;
+    let B = b.y + b.h;
+    if (corner.includes('e')) R = nx;
+    if (corner.includes('w')) L = nx;
+    if (corner.includes('s')) B = ny;
+    if (corner.includes('n')) T = ny;
+    if (R - L < 10) {
+      if (corner.includes('e')) R = L + 10;
+      else L = R - 10;
+    }
+    if (B - T < 10) {
+      if (corner.includes('s')) B = T + 10;
+      else T = B - 10;
+    }
+    const s = cloneShape(orig);
+    const sx = b.w > 0 ? (R - L) / b.w : 1;
+    const sy = b.h > 0 ? (B - T) / b.h : 1;
+    switch (s.type) {
+      case 'rect':
+      case 'oval':
+        s.x = L;
+        s.y = T;
+        s.w = R - L;
+        s.h = B - T;
+        break;
+      case 'text': {
+        s.fontSize = Math.max(6, Math.min(96, Math.round((B - T) / 1.2)));
+        if (corner.includes('w')) s.x = orig.x + (L - b.x);
+        s.y = orig.y + (B - (b.y + b.h));
+        break;
+      }
+      case 'line':
+      case 'poly':
+        s.points = (orig.points ?? [[orig.x, orig.y]]).map(
+          ([px, py]): [number, number] => [L + (px - b.x) * sx, T + (py - b.y) * sy],
+        );
+        s.x = s.points[0]?.[0] ?? L;
+        s.y = s.points[0]?.[1] ?? T;
+        break;
+      case 'path': {
+        let parity = 0;
+        s.d = (orig.d ?? '').replace(/-?\d+(?:\.\d+)?/g, (m) => {
+          const v0 = Number(m);
+          const v = parity++ % 2 === 0 ? L + (v0 - b.x) * sx : T + (v0 - b.y) * sy;
+          return Number.isInteger(Math.round(v)) && Math.abs(v - Math.round(v)) < 0.001 ? `${Math.round(v)}` : `${Math.round(v * 10) / 10}`;
+        });
+        break;
+      }
+      default:
+        break;
+    }
+    return s;
+  }
+
   function deleteSelectedAppear() {
     if (appearSel === null) return;
     const spec = currentAppearSpec();
@@ -313,6 +374,30 @@
       return;
     }
     if (appearTool === 'select') {
+      // Corner handles of the currently selected shape start a resize drag.
+      if (appearSel !== null && appearSel >= 0 && appearSel < spec.shapes.length) {
+        const selShape = spec.shapes[appearSel];
+        if (selShape.type !== 'port') {
+          const b = appearShapeBBox(selShape);
+          const corners: { corner: AppearCorner; x: number; y: number }[] = [
+            { corner: 'nw', x: b.x, y: b.y },
+            { corner: 'ne', x: b.x + b.w, y: b.y },
+            { corner: 'sw', x: b.x, y: b.y + b.h },
+            { corner: 'se', x: b.x + b.w, y: b.y + b.h },
+          ];
+          for (const c of corners) {
+            if (Math.abs(w.x - c.x) <= 7 && Math.abs(w.y - c.y) <= 7) {
+              appearResize = {
+                index: appearSel, corner: c.corner, startX: c.x, startY: c.y,
+                orig: cloneShape(selShape), moved: false,
+              };
+              appearPreview = { index: appearSel, shape: cloneShape(selShape) };
+              mode = 'none';
+              return;
+            }
+          }
+        }
+      }
       const hit = appearShapeAt(spec, w.x, w.y);
       appearSel = hit >= 0 ? hit : null;
       if (hit >= 0) {
@@ -843,6 +928,7 @@
     tapTool = null;
     tapSubName = null;
     appearDrag = null;
+    appearResize = null;
     appearPreview = null;
     appearCreate = null;
     loupe = null;
@@ -1223,6 +1309,16 @@
     }
 
     if (app.editorView === 'appearance') {
+      if (appearResize) {
+        const w2 = toWorld(e.clientX, e.clientY);
+        const p2 = snapPt(w2);
+        appearResize.moved = true;
+        appearPreview = {
+          index: appearResize.index,
+          shape: resizeShape(appearResize.orig, appearResize.corner, p2.x, p2.y),
+        };
+        return;
+      }
       if (appearDrag) {
         const w = toWorld(e.clientX, e.clientY);
         const dx = Math.round((w.x - appearDrag.startX) / 10) * 10;
@@ -1473,7 +1569,17 @@
     clearLongTimer();
 
     if (app.editorView === 'appearance') {
-      if (appearDrag) {
+      if (appearResize) {
+        if (appearResize.moved && appearPreview && !cancelled) {
+          const spec = currentAppearSpec();
+          if (appearPreview.index >= 0 && appearPreview.index < spec.shapes.length) {
+            spec.shapes[appearPreview.index] = appearPreview.shape;
+            app.setAppearanceSpec(spec, 'Resize Appearance Shape');
+          }
+        }
+        appearResize = null;
+        appearPreview = null;
+      } else if (appearDrag) {
         if (appearDrag.moved && appearPreview && !cancelled) {
           const spec = currentAppearSpec();
           if (appearPreview.index >= 0 && appearPreview.index < spec.shapes.length) {
@@ -1815,7 +1921,7 @@
       <button type="button" class={appearTool === 'text' ? 'active' : ''} onclick={() => (appearTool = 'text')}>Text</button>
       <button type="button" class={appearTool === 'port' ? 'active' : ''} onclick={() => (appearTool = 'port')}>Port</button>
       <button type="button" disabled={appearSel === null} onclick={() => deleteSelectedAppear()}>Delete</button>
-      <span class="appear-hint">Appearance of {app.currentCircuitName} — drag shapes to move</span>
+      <span class="appear-hint">Appearance of {app.currentCircuitName} — drag to move, corner handles resize</span>
     </div>
   {/if}
 

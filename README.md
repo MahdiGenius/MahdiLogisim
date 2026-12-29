@@ -60,12 +60,14 @@ plus the Milestone 4 touch/offline launch polish:
     Renaming/deleting circuits updates or blocks affected instances safely.
   - *Appearance editor:* Project > Edit Circuit Appearance draws the circuit's
     appearance (Logisim's default rectangle with notch, or a custom shape imported
-    from a `.circ` file). Add/move/delete rectangles, ovals, lines, text and ports by
-    dragging; instances use the edited appearance immediately.
+    from a `.circ` file). Add, move, resize (corner handles) and delete rectangles,
+    ovals, lines, text and ports by dragging; instances use the edited appearance
+    immediately.
   - *Text labels:* the Text tool places editable text components that round-trip in
     `.circ` files.
   - *Analyze Circuit:* Simulate > Analyze Circuit… computes the truth table over the
-    circuit's input/output pins (up to 12 input bits) with sum-of-products expressions.
+    circuit's input/output pins (up to 12 input bits) with minimized sum-of-products
+    expressions (Quine–McCluskey; unknown outputs act as don't-cares).
   - *Touch & launch (M4):* a magnifier loupe follows your finger while dragging, larger
     touch hit targets, and a soft-keyboard path for typing into poke targets (Keyboard,
     Register/Counter hex editing, RAM/ROM cells) on Android/iPhone. File > Export Image

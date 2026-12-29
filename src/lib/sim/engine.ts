@@ -2135,6 +2135,122 @@ export interface AnalyzeResult {
   error?: string;
 }
 
+interface Implicant {
+  value: number;
+  dash: number;
+}
+
+function impCovers(imp: Implicant, m: number): boolean {
+  return ((m ^ imp.value) & ~imp.dash) === 0;
+}
+
+function popcount(n: number): number {
+  let c = 0;
+  let v = n;
+  while (v) {
+    c += v & 1;
+    v >>= 1;
+  }
+  return c;
+}
+
+/**
+ * Quine–McCluskey sum-of-products minimization. `variableNames[i]` is the
+ * literal for bit i of the minterm index. Rows listed in `dontCares` (unknown
+ * outputs during analysis) may be covered arbitrarily.
+ */
+export function minimizeSop(
+  minterms: number[],
+  dontCares: number[],
+  variableNames: string[],
+): string {
+  const vars = variableNames.length;
+  if (minterms.length === 0) return '0';
+  if (vars === 0) return '1';
+  const all = new Set([...minterms, ...dontCares]);
+  // Prime implicants by repeated combining.
+  let current: Implicant[] = [...all].map((value) => ({ value, dash: 0 }));
+  const primes: Implicant[] = [];
+  for (;;) {
+    const used = new Array<boolean>(current.length).fill(false);
+    const next: Implicant[] = [];
+    const seenNext = new Set<string>();
+    for (let i = 0; i < current.length; i++) {
+      for (let j = i + 1; j < current.length; j++) {
+        const a = current[i];
+        const b = current[j];
+        if (a.dash !== b.dash) continue;
+        const diff = a.value ^ b.value;
+        if (diff === 0 || (diff & (diff - 1)) !== 0) continue;
+        if ((diff & a.dash) !== 0) continue;
+        used[i] = true;
+        used[j] = true;
+        const imp: Implicant = { value: a.value & ~diff, dash: a.dash | diff };
+        const key = `${imp.value}:${imp.dash}`;
+        if (!seenNext.has(key)) {
+          seenNext.add(key);
+          next.push(imp);
+        }
+      }
+    }
+    current.forEach((imp, i) => {
+      if (!used[i]) primes.push(imp);
+    });
+    if (next.length === 0) break;
+    current = next;
+  }
+  const uniq = new Map<string, Implicant>();
+  for (const p of primes) uniq.set(`${p.value}:${p.dash}`, p);
+  const primeList = [...uniq.values()];
+  const coversOf = (m: number): Implicant[] => primeList.filter((p) => impCovers(p, m));
+
+  const chosen: Implicant[] = [];
+  const chosenKeys = new Set<string>();
+  const uncovered = new Set(minterms);
+  const pick = (imp: Implicant) => {
+    const key = `${imp.value}:${imp.dash}`;
+    if (chosenKeys.has(key)) return;
+    chosenKeys.add(key);
+    chosen.push(imp);
+    for (const m of [...uncovered]) if (impCovers(imp, m)) uncovered.delete(m);
+  };
+  // Essential prime implicants first (in minterm order for determinism).
+  for (const m of [...minterms].sort((a, b) => a - b)) {
+    if (!uncovered.has(m)) continue;
+    const cov = coversOf(m);
+    if (cov.length === 1) pick(cov[0]);
+  }
+  // Greedy cover for the rest: most coverage, then fewest literals.
+  while (uncovered.size > 0) {
+    let best: Implicant | null = null;
+    let bestCount = -1;
+    let bestLits = Infinity;
+    for (const imp of primeList) {
+      if (chosenKeys.has(`${imp.value}:${imp.dash}`)) continue;
+      let count = 0;
+      for (const m of uncovered) if (impCovers(imp, m)) count++;
+      const lits = vars - popcount(imp.dash);
+      if (count > bestCount || (count === bestCount && lits < bestLits)) {
+        best = imp;
+        bestCount = count;
+        bestLits = lits;
+      }
+    }
+    if (!best) break;
+    pick(best);
+  }
+  const renderTerm = (imp: Implicant): string => {
+    const parts: string[] = [];
+    for (let i = 0; i < vars; i++) {
+      if ((imp.dash >> i) & 1) continue;
+      parts.push(((imp.value >> i) & 1) === 1 ? variableNames[i] : `~${variableNames[i]}`);
+    }
+    if (parts.length === 0) return '1';
+    return parts.length > 1 ? `(${parts.join(' & ')})` : parts[0];
+  };
+  return chosen.map(renderTerm).join(' + ');
+}
+
 export function analyzeCircuit(
   project: ProjectData,
   circuitName: string,
@@ -2196,32 +2312,27 @@ export function analyzeCircuit(
     });
     rows.push({ inputs: inVals, outputs: outVals });
   }
-  // Sum-of-products expressions (unminimized) per output bit.
+  // Minimized sum-of-products expressions (Quine–McCluskey) per output bit.
+  // Unknown outputs (null rows) act as don't-cares.
   const varName = (pin: AnalyzePin, bit: number): string => {
     const base = pin.label.replace(/\s+/g, '_');
     return pin.width > 1 ? `${base}[${bit}]` : base;
   };
+  const variableNames: string[] = [];
+  inputs.forEach((ip) => {
+    for (let ib = 0; ib < ip.width; ib++) variableNames.push(varName(ip, ib));
+  });
   const expressions: { label: string; expr: string }[] = [];
   outputs.forEach((p, oi) => {
     for (let b = 0; b < p.width; b++) {
-      const terms: string[] = [];
+      const minterms: number[] = [];
+      const dontCares: number[] = [];
       rows.forEach((row, r) => {
         const v = row.outputs[oi];
-        if (v === null || ((v >> b) & 1) === 0) return;
-        const parts: string[] = [];
-        inputs.forEach((ip, ii) => {
-          for (let ib = 0; ib < ip.width; ib++) {
-            const bitVal = (row.inputs[ii] >> ib) & 1;
-            parts.push(bitVal === 1 ? varName(ip, ib) : `~${varName(ip, ib)}`);
-          }
-        });
-        terms.push(parts.length > 1 ? `(${parts.join(' & ')})` : parts.join(' & '));
-        void r;
+        if (v === null) dontCares.push(r);
+        else if (((v >> b) & 1) === 1) minterms.push(r);
       });
-      const expr = terms.length === 0 ? '0'
-        : terms.length === rows.length ? '1'
-        : terms.join(' + ');
-      expressions.push({ label: varName(p, b), expr });
+      expressions.push({ label: varName(p, b), expr: minimizeSop(minterms, dontCares, variableNames) });
     }
   });
   return { inputs, outputs, rows, expressions };
