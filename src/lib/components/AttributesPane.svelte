@@ -122,6 +122,15 @@
     app.changeAttr(comp.id, def.name, checked);
   }
 
+  /** Bounded integer attributes render as a dropdown (like Logisim), when the range is small. */
+  function boundedRange(def: AttrDef): number[] | null {
+    if (def.min === undefined || def.max === undefined) return null;
+    if (def.max - def.min + 1 > 32) return null;
+    const out: number[] = [];
+    for (let n = def.min; n <= def.max; n++) out.push(n);
+    return out;
+  }
+
   function onTextChange(comp: ComponentData, def: AttrDef, e: Event) {
     const el = e.currentTarget as HTMLInputElement & HTMLTextAreaElement;
     const raw = el.value;
@@ -230,15 +239,28 @@
                   onchange={(e) => onColorChange(selComp, def, e)}
                 />
               {:else if def.kind === 'int' || def.kind === 'bitwidth'}
-                <input
-                  class="cell-text cell-num"
-                  type="text"
-                  inputmode="numeric"
-                  aria-label={def.label}
-                  spellcheck="false"
-                  value={String(selComp.attrs[def.name] ?? def.default)}
-                  onchange={(e) => onTextChange(selComp, def, e)}
-                />
+                {#if boundedRange(def)}
+                  <select
+                    class="cell-select"
+                    aria-label={def.label}
+                    value={String(selComp.attrs[def.name] ?? def.default)}
+                    onchange={(e) => onSelectChange(selComp, def, e)}
+                  >
+                    {#each boundedRange(def) ?? [] as n (n)}
+                      <option value={n}>{n}</option>
+                    {/each}
+                  </select>
+                {:else}
+                  <input
+                    class="cell-text cell-num"
+                    type="text"
+                    inputmode="numeric"
+                    aria-label={def.label}
+                    spellcheck="false"
+                    value={String(selComp.attrs[def.name] ?? def.default)}
+                    onchange={(e) => onTextChange(selComp, def, e)}
+                  />
+                {/if}
               {:else if def.kind === 'multiline'}
                 <textarea
                   class="cell-text cell-multiline"

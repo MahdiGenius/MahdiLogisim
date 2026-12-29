@@ -131,6 +131,15 @@
     update();
     mq.addEventListener('change', update);
 
+    // The app has its own context menu: suppress the browser menu everywhere
+    // except inside editable text fields.
+    const onContext = (e: Event) => {
+      const t = e.target as HTMLElement | null;
+      if (t && t.closest('input, textarea, select, [contenteditable="true"]')) return;
+      e.preventDefault();
+    };
+    window.addEventListener('contextmenu', onContext);
+
     const TOOL_KEYS: ToolId[] = ['poke', 'edit', 'text', 'pin-in', 'pin-out', 'not', 'and', 'or'];
 
     const onKey = (e: KeyboardEvent) => {
@@ -297,6 +306,7 @@
     return () => {
       mq.removeEventListener('change', update);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('contextmenu', onContext);
     };
   });
 </script>

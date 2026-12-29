@@ -5,9 +5,11 @@
     LIB_SUBCIRCUIT,
     SUBCIRCUIT_DEF,
     TOOL_PLACEMENTS,
+    attrBool,
     defaultAppearanceSpec,
     gateInputs,
     getCompDef,
+    getCompDefOf,
     interfacePinsOf,
     parseAppearanceSpec,
     subcircuitInstanceAttrs,
@@ -73,6 +75,17 @@
   let appearPreview = $state<{ index: number; shape: AppearShape } | null>(null);
   let appearCreate = $state<{ type: 'rect' | 'oval' | 'line'; start: Pt; cur: Pt } | null>(null);
   let appearDrag: { index: number; startX: number; startY: number; orig: AppearShape; moved: boolean } | null = null;
+  let hoverPort = $state<{ x: number; y: number; label: string } | null>(null);
+  const hoverTipLeft = $derived.by(() => {
+    if (!hoverPort) return 0;
+    const sx = app.panX + hoverPort.x * (app.zoom / 100);
+    return Math.max(4, Math.min(Math.max(4, cssW - 170), sx + 12));
+  });
+  const hoverTipTop = $derived.by(() => {
+    if (!hoverPort) return 0;
+    const sy = app.panY + hoverPort.y * (app.zoom / 100);
+    return Math.max(4, Math.min(Math.max(4, cssH - 34), sy + 14));
+  });
   type AppearCorner = 'nw' | 'ne' | 'sw' | 'se';
   let appearResize: { index: number; corner: AppearCorner; startX: number; startY: number; orig: AppearShape; moved: boolean } | null = null;
 
@@ -106,6 +119,7 @@
     const t = app.selectedTool;
     if (TOOL_PLACEMENTS[t] || t === 'wiring') return 'crosshair';
     if (t === 'text') return 'text';
+    if (hoverPort && t === 'edit') return 'crosshair';
     return 'default';
   });
 
@@ -559,6 +573,25 @@
       drawSelectionHandles(ctx, circuit, env);
     }
 
+    // Hovered / wire-target port highlight (green ring, Logisim-style).
+    {
+      let hl: { x: number; y: number } | null = hoverPort;
+      if (!hl && (mode === 'wiring' || mode === 'chain') && previewTo) {
+        const d = portHitDetail(previewTo.x, previewTo.y);
+        if (d) hl = d;
+      }
+      if (hl) {
+        const r = Math.max(3, Math.min(16, 9 / scale));
+        ctx.strokeStyle = '#00a000';
+        ctx.lineWidth = 2 / scale;
+        ctx.fillStyle = 'rgba(0,180,0,0.18)';
+        ctx.beginPath();
+        ctx.arc(hl.x, hl.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
     // Wire segments of a selection being dragged.
     if (ghostWires && ghostWires.length > 0) {
       strokeSegs(ctx, ghostWires, '#808080', 3, [4, 3]);
@@ -644,6 +677,7 @@
     void appearCreate;
     void appearTool;
     void loupe;
+    void hoverPort;
     void ghostMoves;
     void hiddenWireIdx;
     void ghostWires;
@@ -769,21 +803,69 @@
     return null;
   }
 
+  interface PortHit {
+    x: number;
+    y: number;
+    comp: ComponentData;
+    index: number;
+  }
+
   /** Nearest component port within tolerance of a world point (for wire snapping). */
-  function portHitAt(wx: number, wy: number): Pt | null {
+  function portHitDetail(wx: number, wy: number): PortHit | null {
     const tol = activePointerType === 'touch' ? 16 / (app.zoom / 100) : Math.max(5, 8 / (app.zoom / 100));
-    let best: Pt | null = null;
+    let best: PortHit | null = null;
     let bestD = Infinity;
     for (const comp of app.currentCircuit.comps) {
-      for (const p of componentPortLocations(comp)) {
+      const locs = componentPortLocations(comp);
+      for (let i = 0; i < locs.length; i++) {
+        const p = locs[i];
         const d = Math.hypot(wx - p.x, wy - p.y);
         if (d <= tol && d < bestD) {
           bestD = d;
-          best = { x: p.x, y: p.y };
+          best = { x: p.x, y: p.y, comp, index: i };
         }
       }
     }
     return best;
+  }
+
+  function portHitAt(wx: number, wy: number): Pt | null {
+    const hit = portHitDetail(wx, wy);
+    return hit ? { x: hit.x, y: hit.y } : null;
+  }
+
+  /** Tooltip text shown when hovering a port (Logisim port tooltips). */
+  function portTooltip(comp: ComponentData, index: number): string {
+    switch (comp.name) {
+      case 'Pin':
+        return attrBool(comp.attrs, 'output', false) ? 'Output pin' : 'Input pin';
+      case 'Probe':
+        return 'Probe input';
+      case 'Clock':
+        return 'Clock output';
+      case 'Constant':
+        return 'Constant output';
+      case 'Power':
+        return 'Power output';
+      case 'Ground':
+        return 'Ground output';
+      case 'Button':
+        return 'Button output';
+      case 'LED':
+        return 'LED input';
+      case 'Pull Resistor':
+        return 'Pull resistor';
+      case 'Splitter':
+        return index === 0 ? 'Combined bus' : 'Split bus';
+      case 'Tunnel':
+        return 'Tunnel';
+      default: {
+        const def = getCompDefOf(comp);
+        const port = def?.ports(comp.attrs)[index];
+        const role = port?.kind === 'output' ? 'Output' : port?.kind === 'input' ? 'Input' : 'Port';
+        return `${comp.name}: ${role}`;
+      }
+    }
   }
 
   /** Snap a wire endpoint to a nearby port when close, else to the 10-unit grid. */
@@ -1126,6 +1208,7 @@
     pressClient = { x: e.clientX, y: e.clientY };
     const tool = app.selectedTool;
     activePointerType = e.pointerType;
+    hoverPort = null;
     if (tool !== 'poke') {
       try {
         softInput?.blur();
@@ -1246,7 +1329,23 @@
 
   function onHover(e: PointerEvent) {
     if (e.pointerType !== 'mouse') return;
+    activePointerType = 'mouse';
     const w = toWorld(e.clientX, e.clientY);
+    // Port hover feedback (highlight ring + tooltip) for Edit/Wiring tools.
+    if ((app.selectedTool === 'edit' || app.selectedTool === 'wiring') && e.buttons === 0) {
+      const hit = portHitDetail(w.x, w.y);
+      const next = hit ? { x: hit.x, y: hit.y, label: portTooltip(hit.comp, hit.index) } : null;
+      const same =
+        (next === null && hoverPort === null) ||
+        (next !== null &&
+          hoverPort !== null &&
+          next.x === hoverPort.x &&
+          next.y === hoverPort.y &&
+          next.label === hoverPort.label);
+      if (!same) hoverPort = next;
+    } else if (hoverPort) {
+      hoverPort = null;
+    }
     if (TOOL_PLACEMENTS[app.selectedTool]) {
       const p = snapPt(w);
       if (!hoverPt || hoverPt.x !== p.x || hoverPt.y !== p.y) hoverPt = p;
@@ -1665,7 +1764,10 @@
   }
 
   function onPointerLeave() {
-    if (pointers.size === 0) hoverPt = null;
+    if (pointers.size === 0) {
+      hoverPt = null;
+      hoverPort = null;
+    }
   }
 
   function zoomAt(clientX: number, clientY: number, nextZoom: number) {
@@ -1931,6 +2033,12 @@
     </div>
   {/if}
 
+  {#if hoverPort && app.editorView === 'layout'}
+    <div class="port-tip" style:left={`${hoverTipLeft}px`} style:top={`${hoverTipTop}px`} role="tooltip">
+      {hoverPort.label}
+    </div>
+  {/if}
+
   <input
     bind:this={softInput}
     class="soft-input"
@@ -2061,6 +2169,21 @@
     display: block;
     width: 100%;
     height: 100%;
+  }
+
+  .port-tip {
+    position: absolute;
+    z-index: 45;
+    max-width: 220px;
+    padding: 1px 6px;
+    background: #ffffe1;
+    border: 1px solid #808080;
+    box-shadow: 1px 1px 3px rgba(0, 0, 0, 0.25);
+    font-family: Tahoma, 'Segoe UI', Verdana, sans-serif;
+    font-size: 11px;
+    color: #000000;
+    white-space: nowrap;
+    pointer-events: none;
   }
 
   .soft-input {
