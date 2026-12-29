@@ -1109,9 +1109,9 @@ export class AppState {
     return comp.id;
   }
 
-  /** Place a Text label component at a point (Text tool). */
+  /** Place a Text label component at a point (Text tool); text starts empty for inline editing. */
   placeText(x: number, y: number): string | null {
-    const comp = makeComponent(LIB_BASE, 'Text', x, y, { text: 'text' });
+    const comp = makeComponent(LIB_BASE, 'Text', x, y, { text: '' });
     if (!comp) return null;
     const ok = this.mutate('Add Text', (_p, c) => {
       c.comps.push(comp);

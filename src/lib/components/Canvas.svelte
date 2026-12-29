@@ -6,6 +6,7 @@
     SUBCIRCUIT_DEF,
     TOOL_PLACEMENTS,
     attrBool,
+    attrStr,
     defaultAppearanceSpec,
     gateInputs,
     getCompDef,
@@ -23,6 +24,8 @@
   import {
     boundsExpand,
     boundsIntersect,
+    fontCss,
+    parseFont,
     wireBounds,
     wireNear,
     type AttrValue,
@@ -496,6 +499,64 @@
     }
   }
 
+  function openTextEditor(comp: ComponentData) {
+    editingText = {
+      compId: comp.id,
+      x: comp.x,
+      y: comp.y,
+      font: attrStr(comp.attrs, 'font', 'SansSerif plain 12') || 'SansSerif plain 12',
+      halign: attrStr(comp.attrs, 'halign', 'center'),
+      valign: attrStr(comp.attrs, 'valign', 'base'),
+    };
+    textDraft = attrStr(comp.attrs, 'text', '');
+  }
+
+  function commitTextEdit() {
+    if (!editingText) return;
+    const { compId } = editingText;
+    const draft = textDraft;
+    editingText = null;
+    textDraft = '';
+    const comp = app.currentCircuit.comps.find((c) => c.id === compId);
+    if (!comp) return;
+    if (draft.trim() === '') {
+      app.setSelection([compId], []);
+      app.deleteSelection();
+    } else if (draft !== attrStr(comp.attrs, 'text', '')) {
+      app.changeAttr(compId, 'text', draft);
+    }
+  }
+
+  function cancelTextEdit() {
+    if (!editingText) return;
+    const { compId } = editingText;
+    editingText = null;
+    textDraft = '';
+    const comp = app.currentCircuit.comps.find((c) => c.id === compId);
+    if (comp && attrStr(comp.attrs, 'text', '') === '') {
+      app.setSelection([compId], []);
+      app.deleteSelection();
+    }
+  }
+
+  function onTextEditorKey(e: KeyboardEvent) {
+    e.stopPropagation();
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      commitTextEdit();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelTextEdit();
+    }
+  }
+
+  function onCanvasDblClick(e: MouseEvent) {
+    if (app.editorView !== 'layout') return;
+    const w = toWorld(e.clientX, e.clientY);
+    const comp = compHit(w.x, w.y);
+    if (comp && comp.name === 'Text') openTextEditor(comp);
+  }
+
   function focusSoftInput() {
     try {
       softInput?.focus({ preventScroll: true });
@@ -557,6 +618,7 @@
       ghostMoves: ghostMoves ?? undefined,
       hiddenWires: hiddenWireIdx ?? undefined,
       zoomScale: scale,
+      hiddenComps: editingText ? new Set([editingText.compId]) : undefined,
     };
 
     ctx.setTransform(d * scale, 0, 0, d * scale, d * app.panX, d * app.panY);
@@ -690,6 +752,14 @@
     void cssH;
     void dpr;
     scheduleDraw();
+  });
+
+  // Focus the inline text editor whenever it opens.
+  $effect(() => {
+    if (editingText && textEditorEl) {
+      textEditorEl.focus();
+      textEditorEl.select();
+    }
   });
 
   // Dismiss the soft-keyboard input when poke focus is cleared.
@@ -914,6 +984,27 @@
   let loupe = $state<{ sx: number; sy: number; wx: number; wy: number } | null>(null);
   let loupeCanvas: HTMLCanvasElement | undefined = $state();
   let softInput: HTMLInputElement | undefined = $state();
+  // Inline text editing (Text tool / double-click a Text label)
+  let editingText = $state<{ compId: string; x: number; y: number; font: string; halign: string; valign: string } | null>(null);
+  let textDraft = $state('');
+  let textEditorEl: HTMLTextAreaElement | undefined = $state();
+  const textEditStyle = $derived.by(() => {
+    if (!editingText) return '';
+    const scale = app.zoom / 100;
+    const sx = app.panX + editingText.x * scale;
+    const sy = app.panY + editingText.y * scale;
+    const fi = parseFont(editingText.font);
+    const fs = Math.max(8, fi.size * scale);
+    const css = fontCss(fi).replace(/[\d.]+px/, `${fs}px`);
+    const tx = editingText.halign === 'center' ? '-50%' : editingText.halign === 'end' ? '-100%' : '0';
+    const ty =
+      editingText.valign === 'top' ? '0' :
+      editingText.valign === 'bottom' ? '-100%' :
+      editingText.valign === 'center' ? '-50%' : '-78%';
+    const longest = Math.max(4, ...textDraft.split('\n').map((l) => l.length));
+    const w = Math.max(60, longest * fs * 0.62 + 20);
+    return `left:${sx}px;top:${sy}px;font:${css};transform:translate(${tx},${ty});width:${w}px;`;
+  });
   const loupeLeft = $derived(loupe ? Math.max(4, Math.min(Math.max(4, cssW - 140), loupe.sx - 66)) : 0);
   const loupeTop = $derived(loupe ? Math.max(4, loupe.sy - 172) : 0);
   let mode: Mode = 'none';
@@ -1305,12 +1396,19 @@
       return;
     }
 
-    // Text tool: place a text label (edit it in the Attributes pane).
+    // Text tool: click to type inline on the canvas (Logisim-style).
     if (tool === 'text') {
       const w = toWorld(e.clientX, e.clientY);
       if (isMouse) {
-        const p = snapPt(w);
-        app.placeText(p.x, p.y);
+        const existing = compHit(w.x, w.y);
+        if (existing && existing.name === 'Text') {
+          openTextEditor(existing);
+        } else {
+          const p = snapPt(w);
+          const id = app.placeText(p.x, p.y);
+          const placed = id ? app.currentCircuit.comps.find((c) => c.id === id) : undefined;
+          if (placed) openTextEditor(placed);
+        }
         mode = 'none';
       } else {
         tapMode = 'text';
@@ -1631,8 +1729,15 @@
       app.pendingSubcircuit = null;
       app.placeSubcircuit(subName, p.x, p.y);
     } else if (kind === 'text' && w) {
-      const p = snapPt(w);
-      app.placeText(p.x, p.y);
+      const existing = compHit(w.x, w.y);
+      if (existing && existing.name === 'Text') {
+        openTextEditor(existing);
+      } else {
+        const p = snapPt(w);
+        const id = app.placeText(p.x, p.y);
+        const placed = id ? app.currentCircuit.comps.find((c) => c.id === id) : undefined;
+        if (placed) openTextEditor(placed);
+      }
     }
   }
 
@@ -1984,6 +2089,7 @@
     onpointerup={endPointer}
     onpointercancel={endPointer}
     onpointerleave={onPointerLeave}
+    ondblclick={onCanvasDblClick}
     onwheel={onWheel}
     oncontextmenu={(e) => e.preventDefault()}
   ></canvas>
@@ -2037,6 +2143,21 @@
     <div class="port-tip" style:left={`${hoverTipLeft}px`} style:top={`${hoverTipTop}px`} role="tooltip">
       {hoverPort.label}
     </div>
+  {/if}
+
+  {#if editingText}
+    <textarea
+      bind:this={textEditorEl}
+      class="text-editor"
+      style={textEditStyle}
+      rows={Math.max(1, textDraft.split('\n').length)}
+      value={textDraft}
+      aria-label="Edit text"
+      spellcheck="false"
+      oninput={(e) => (textDraft = (e.currentTarget as HTMLTextAreaElement).value)}
+      onkeydown={onTextEditorKey}
+      onfocusout={() => commitTextEdit()}
+    ></textarea>
   {/if}
 
   <input
@@ -2184,6 +2305,20 @@
     color: #000000;
     white-space: nowrap;
     pointer-events: none;
+  }
+
+  .text-editor {
+    position: absolute;
+    z-index: 56;
+    padding: 1px 3px;
+    margin: 0;
+    border: 1px dashed #0078d7;
+    background: rgba(255, 255, 255, 0.85);
+    color: #000000;
+    outline: none;
+    resize: none;
+    overflow: hidden;
+    line-height: 1.25;
   }
 
   .soft-input {

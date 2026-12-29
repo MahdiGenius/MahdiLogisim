@@ -105,6 +105,8 @@ export interface PaintEnv {
   zoomScale?: number;
   selComps?: ReadonlySet<string>;
   selWires?: ReadonlySet<string>;
+  /** components hidden while being edited inline (text editor overlay) */
+  hiddenComps?: ReadonlySet<string>;
   /** components being dragged: drawn as ghosts at the target location */
   ghostMoves?: ReadonlyMap<string, { x: number; y: number }>;
   hiddenWires?: ReadonlySet<number>;
@@ -3163,6 +3165,7 @@ export function paintCircuit(ctx: Ctx, circuit: CircuitLike, env: PaintEnv): voi
   paintWidthErrors(ctx, env);
   for (const ct of env.topo.comps) {
     if (env.ghostMoves?.has(ct.comp.id)) continue;
+    if (env.hiddenComps?.has(ct.comp.id)) continue;
     paintComponent(ctx, ct, env);
   }
   if (env.ghostMoves) {
