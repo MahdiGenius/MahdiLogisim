@@ -20,33 +20,58 @@
   let resizing = $state(false);
   let zoomListOpen = $state(false);
 
-  // ---- One-time phone install banner (Milestone 4 polish) ----
-  const INSTALL_SEEN_KEY = 'mahdilogisim.installPromptSeen';
+  // ---- Install banner (phone + desktop) ----
+  // Policy: an explicit dismissal snoozes the banner for 30 days, up to 3
+  // dismissals total (then never again). Ignoring it (leaving without a click)
+  // does not count, so it may appear again on a later visit. Installing ends it.
+  const INSTALL_COUNT_KEY = 'mahdilogisim.installDismissCount';
+  const INSTALL_LAST_DISMISS_KEY = 'mahdilogisim.installLastDismissAt';
+  const INSTALL_DONE_KEY = 'mahdilogisim.installDone';
+  const INSTALL_SNOOZE_MS = 30 * 24 * 60 * 60 * 1000;
   let installBanner = $state(false);
   const isIOS =
     typeof navigator !== 'undefined' && /iphone|ipad|ipod/i.test(navigator.userAgent);
-  function installSeen(): boolean {
+  function installDismissCount(): number {
     try {
-      return localStorage.getItem(INSTALL_SEEN_KEY) === '1';
+      return Number(localStorage.getItem(INSTALL_COUNT_KEY)) || 0;
+    } catch {
+      return 0;
+    }
+  }
+  function installSnoozed(): boolean {
+    try {
+      if (localStorage.getItem(INSTALL_DONE_KEY) === '1') return true;
+      if (installDismissCount() >= 3) return true;
+      const last = Number(localStorage.getItem(INSTALL_LAST_DISMISS_KEY)) || 0;
+      if (last && Date.now() - last < INSTALL_SNOOZE_MS) return true;
+      return false;
     } catch {
       return false;
     }
   }
-  function markInstallSeen() {
+  function recordInstallDismiss() {
     try {
-      localStorage.setItem(INSTALL_SEEN_KEY, '1');
+      localStorage.setItem(INSTALL_COUNT_KEY, String(installDismissCount() + 1));
+      localStorage.setItem(INSTALL_LAST_DISMISS_KEY, String(Date.now()));
+    } catch {
+      /* storage unavailable */
+    }
+  }
+  function markInstallDone() {
+    try {
+      localStorage.setItem(INSTALL_DONE_KEY, '1');
     } catch {
       /* storage unavailable */
     }
   }
   function dismissInstall() {
     installBanner = false;
-    markInstallSeen();
+    recordInstallDismiss();
   }
   async function installFromBanner() {
     installBanner = false;
-    markInstallSeen();
     await app.installApp();
+    markInstallDone();
   }
 
   $effect(() => {
@@ -160,20 +185,19 @@
     update();
     mq.addEventListener('change', update);
 
-    // Show the install banner once (phone and desktop, not already installed).
+    // Show the install banner unless installed, snoozed, or dismissed 3 times.
     let installTimer: ReturnType<typeof setTimeout> | undefined;
     const navStandalone = (navigator as { standalone?: boolean }).standalone === true;
     const isStandalone =
       navStandalone || window.matchMedia('(display-mode: standalone)').matches;
-    if (!installSeen() && !isStandalone) {
+    if (!installSnoozed() && !isStandalone) {
       installTimer = setTimeout(() => {
         installBanner = true;
-        markInstallSeen();
       }, 1200);
     }
     const onInstalled = () => {
       installBanner = false;
-      markInstallSeen();
+      markInstallDone();
     };
     window.addEventListener('appinstalled', onInstalled);
 
