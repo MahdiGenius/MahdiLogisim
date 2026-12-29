@@ -247,7 +247,7 @@
                     onchange={(e) => onSelectChange(selComp, def, e)}
                   >
                     {#each boundedRange(def) ?? [] as n (n)}
-                      <option value={n}>{n}</option>
+                      <option value={String(n)}>{n}</option>
                     {/each}
                   </select>
                 {:else}
